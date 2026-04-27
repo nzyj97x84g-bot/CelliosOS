@@ -1,14 +1,62 @@
 "use client";
 
 import { Fragment, useState, useMemo, useCallback, useEffect, useRef } from "react";
+import { supabaseBrowser as supabase } from "@/src/integrations/supabase/supabase.browser";
+import { gid } from "@/src/shared/utils/id";
+import { formatIcsUtc, nowIsoTimestamp, todayIsoDate, toDatetimeLocalValue } from "@/src/shared/utils/date";
+import { buildCsv, downloadCsv } from "@/src/shared/utils/csv";
+import { formatCompactEuro, formatCompactNumber, monthLabel, monthShort } from "@/src/shared/utils/format";
+import { can } from "@/src/core/permissions/can";
+import { PERMISSIONS } from "@/src/core/permissions/permissions";
+import { PURCHASING_AUDIT_HEADERS, PURCHASING_AUDIT_WORKSHEET } from "@/src/core/audit/audit.constants";
+import {
+  PURCHASE_ORDER_STATUS_OPTIONS,
+  PURCHASE_PAYMENT_STATUS_OPTIONS,
+  PURCHASE_REQUEST_STATUS_OPTIONS,
+} from "@/src/modules/purchasing/domain/purchasing.constants";
+import { assertValidPurchaseRequestTransition } from "@/src/modules/purchasing/domain/purchaseRequest.workflow";
+import { purchasingExcelRepository } from "@/src/modules/purchasing/server/purchasingExcel.repository";
+import { purchasingService } from "@/src/modules/purchasing/server/purchasing.service";
+import DashboardPage from "@/src/modules/dashboard/components/DashboardPage";
+import PurchasingPage from "@/src/modules/purchasing/components/PurchasingPage";
+import SettingsPage from "@/src/modules/settings/components/SettingsPage";
+import { ModulePage } from "@/src/design-system/layouts/ModulePage";
+import { EmptyState, LoadingState, MetricCard, SectionHeader, StatusBadge } from "@/src/design-system/patterns";
 
 /* ── utils ── */
-function gid(){return Math.random().toString(36).slice(2,9);}
-function fmt(n){if(n==null)return "—";const a=Math.abs(n);if(a>=1e6)return (n<0?"-":"")+(a/1e6).toFixed(1).replace(".0","")+"M";if(a>=1e3)return (n<0?"-":"")+(a/1e3).toFixed(1).replace(".0","")+"k";return Math.round(n).toString();}
-function fE(n){return fmt(n)+" €";}
-const ML=["Jan","Feb","Mär","Apr","Mai","Jun","Jul","Aug","Sep","Okt","Nov","Dez"];
-function mL(i,sy=2026,sm=0){return `${ML[(sm+i)%12]} ${sy+Math.floor((sm+i)/12)}`;}
-function mS(i,sm=0){return ML[(sm+i)%12];}
+function escapeIcsText(v){return String(v||"").replace(/\\/g,"\\\\").replace(/;/g,"\\;").replace(/,/g,"\\,").replace(/\r?\n/g,"\\n");}
+function downloadIcsFile({title,description,location,start,end,attendees=[]}){
+  const uid=`${gid()}@launchpad-local`;
+  const lines=[
+    "BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Launchpad//DE","CALSCALE:GREGORIAN","METHOD:PUBLISH",
+    "BEGIN:VEVENT",
+    `UID:${uid}`,
+    `DTSTAMP:${formatIcsUtc(new Date())}`,
+    `DTSTART:${formatIcsUtc(start)}`,
+    `DTEND:${formatIcsUtc(end)}`,
+    `SUMMARY:${escapeIcsText(title)}`,
+    `DESCRIPTION:${escapeIcsText(description)}`,
+    location?`LOCATION:${escapeIcsText(location)}`:"",
+    ...attendees.filter(a=>a.email).map(a=>`ATTENDEE;CN=${escapeIcsText(a.name)};RSVP=TRUE:mailto:${a.email}`),
+    "END:VEVENT","END:VCALENDAR",
+  ].filter(Boolean);
+  const blob=new Blob([lines.join("\r\n")],{type:"text/calendar;charset=utf-8"});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a");
+  a.href=url;
+  a.download=`${(title||"termin").replace(/[^\w\-]+/g,"_").slice(0,72)}.ics`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+function defaultPmKit(){return{charter:{goal:"",scopeIn:"",scopeOut:"",successKpis:"",sponsor:""},deliverables:[],raci:[],issues:[],changeRequests:[],meetings:[],lessons:"",commsCadence:""};}
+function mergePmKit(pr){return{...defaultPmKit(),...(pr?.pmKit||{})};}
+function teamAttendees(s,teamIds){return(teamIds||[]).map(id=>{const tm=(s.team||[]).find(t=>t.id===id);return tm?{name:memberKey(tm),email:(tm.email||"").trim()}:null;}).filter(x=>x&&x.email);}
+const fmt=formatCompactNumber;
+const fE=formatCompactEuro;
+const mL=monthLabel;
+const mS=monthShort;
 function clampW(w){return Math.min(4,Math.max(1,Number(w)||1));}
 function memberKey(m){return m?.name||m?.role||"";}
 function syncNodeDone(n){
@@ -180,17 +228,151 @@ function taskPlanSort(tasks=[]){
 /* ── colors ── */
 const C={bg:"var(--lp-bg)",bg2:"var(--lp-card)",t:"var(--lp-text)",t2:"var(--lp-text2)",t3:"var(--lp-text3)",b:"var(--lp-border)",b2:"#D8D5CF",g50:"#EAF8EF",g8:"var(--lp-green)",a50:"#FFF4E6",a8:"var(--lp-amber)",r50:"#FEECEC",r8:"var(--lp-red)",tl50:"#E6F8F1",tl8:"#0F766E",p50:"#F1EFFF",p8:"#5B21B6",co50:"#FDF0EA",co8:"#9A3412",bl50:"#E8F0FF",bl8:"var(--lp-accent)"};
 
+const ROLE_LEITUNG="Admin";
+const ROLE_MITARBEITEND="Mitarbeiter";
+const ROLE_DEMO="Demo";
+const USER_PROFILE_TABLE="user_profiles";
+const EMPLOYEE_DIRECTORY_TABLE="employee_directory";
+const DEPARTMENT_OPTIONS=["Mgmt","Tech","Produkt","Sales","Finance","HR","Operations","Support"];
+const DEFAULT_EMPLOYEE_PERMS={dash:true,kpi:true,cash:true,sales:false,buy:true,cap:false,proj:true,fund:false,risk:true,ai:true,survey:false,onedrive:false,set:true,editData:false,wiMode:false};
+const DEFAULT_ADMIN_PERMS={dash:true,kpi:true,cash:true,sales:true,buy:true,cap:true,proj:true,fund:true,risk:true,ai:true,survey:true,onedrive:true,set:true,editData:true,wiMode:true};
+function normalizedPerms(raw,role){
+  const base=role===ROLE_LEITUNG?DEFAULT_ADMIN_PERMS:DEFAULT_EMPLOYEE_PERMS;
+  const src=raw&&typeof raw==="object"?raw:{};
+  return {...base,...src};
+}
+function appRoleFromDb(v){
+  const x=String(v||"").toLowerCase().trim();
+  if(x==="admin"||x==="leitung") return ROLE_LEITUNG;
+  if(x==="mitarbeiter"||x==="employee"||x==="staff") return ROLE_MITARBEITEND;
+  return ROLE_MITARBEITEND;
+}
+/** Standardfreigaben für Rolle „Demo“ (Reiter-IDs, plus editData / wiMode). */
+const DEFAULT_DEMO_PERMS={dash:true,kpi:true,cash:true,sales:true,buy:true,cap:true,proj:true,fund:true,risk:true,ai:true,survey:true,onedrive:true,set:true,editData:true,wiMode:true};
+function mergedDemoPerms(s){return {...DEFAULT_DEMO_PERMS,...(s?.demoPerms||{})};}
+function demoPermOn(s,key){return !!mergedDemoPerms(s)[key];}
+function roleTabVisible(s,tabId){
+  if(!s) return true;
+  return can(s,PERMISSIONS.TAB_VIEW,{tabId});
+}
+function roleCanEdit(s){
+  if(!s) return false;
+  return can(s,PERMISSIONS.DATA_EDIT);
+}
+function roleCanWi(s){
+  if(!s) return false;
+  return can(s,PERMISSIONS.WI_MODE);
+}
+
+/** Durchschnitts-/Plan-Zusatz nur im Was-wäre-wenn-Modus (kein einzelnes Projekt nötig). */
+const DEFAULT_WI_PROJECT_BLEND={
+  fromMo:0,
+  toMo:null,
+  monthlyRevExtra:0,
+  monthlyProcExtra:0,
+  monthlyHoursExtra:0,
+  equivActiveExtra:0,
+  capacityOwner:"",
+  /** flat | linear | hockey | custom — Auftragsverlauf in Plan-Quartalen (% der Basis-Monatswerte). */
+  wiRampPreset:"flat",
+  /** Nur bei wiRampPreset==="custom": Prozent je Quartal im gewählten Zeitraum (erstes Quartal = erste3 Planmonate ab „Von“). */
+  quarterlyPct:[],
+};
+function mergeWiProjectBlend(b){
+  const raw=typeof b==="object"&&b?b:{};
+  const out={...DEFAULT_WI_PROJECT_BLEND,...raw};
+  out.quarterlyPct=Array.isArray(raw.quarterlyPct)?[...raw.quarterlyPct]:[];
+  if(out.wiRampPreset==null||out.wiRampPreset==="") out.wiRampPreset="flat";
+  return out;
+}
+function wiBlendSpan(b,s){
+  const pm=s?.pm??12;
+  const from=Math.max(0,Math.min(pm-1,Number.isFinite(Number(b?.fromMo))?Number(b.fromMo):0));
+  const toRaw=b?.toMo;
+  const toUnclamped=toRaw==null||toRaw===""||!Number.isFinite(Number(toRaw))?pm-1:Number(toRaw);
+  const to=Math.max(from,Math.min(pm-1,toUnclamped));
+  return {from,to};
+}
+/** Anzahl Plan-Quartale im Blend-Zeitraum (je3 Monate ab „Von“). */
+function wiBlendQuarterCount(from,to){return Math.max(1,Math.ceil((to-from+1)/3));}
+/** Preset-Kurve als % der Basis (100 = wie eingegebene Monatswerte). */
+function wiBlendPresetSeries(preset,nQ){
+  if(nQ<=0) return [100];
+  if(preset==="linear"){
+    return Array.from({length:nQ},(_,i)=>Math.round(30+(70*i/Math.max(1,nQ-1))));
+  }
+  if(preset==="hockey"){
+    const curve=[20,26,34,48,65,88,115,145,175];
+    return Array.from({length:nQ},(_,i)=>{
+      const t=nQ===1?1:i/Math.max(1,nQ-1);
+      const x=t*(curve.length-1);
+      const i0=Math.floor(x),i1=Math.min(curve.length-1,i0+1);
+      return Math.round(curve[i0]+(curve[i1]-curve[i0])*(x-i0));
+    });
+  }
+  return Array(nQ).fill(100);
+}
+function wiBlendEffectiveQuarterPct(bb,s){
+  const b=mergeWiProjectBlend(bb);
+  const {from,to}=wiBlendSpan(b,s);
+  const nQ=wiBlendQuarterCount(from,to);
+  const preset=b.wiRampPreset||"flat";
+  if(preset==="custom"){
+    const u=(b.quarterlyPct||[]).map(x=>Math.max(0,Number(x)||0));
+    if(!u.length) return Array(nQ).fill(100);
+    return Array.from({length:nQ},(_,i)=>u[Math.min(i,u.length-1)]??u[u.length-1]??100);
+  }
+  if(preset==="flat") return Array(nQ).fill(100);
+  return wiBlendPresetSeries(preset,nQ);
+}
+/** Faktor 0..n für Monat m (Anteil der Quartals-% am Basis-Monatswert). */
+function wiBlendMonthFactor(bb,s,m){
+  const b=mergeWiProjectBlend(bb);
+  const {from,to}=wiBlendSpan(b,s);
+  if(m<from||m>to) return 0;
+  const qs=wiBlendEffectiveQuarterPct(b,s);
+  const q=Math.floor((m-from)/3);
+  const pct=qs[Math.min(q,qs.length-1)]??100;
+  return Math.max(0,Number(pct)||0)/100;
+}
+function wiBlendWeightedMonthlySum(s,baseMonthly){
+  if(!s?.wiMode||!baseMonthly)return 0;
+  const bb=mergeWiProjectBlend(s.wiProjectBlend);
+  const {from,to}=wiBlendSpan(bb,s);
+  let sum=0;
+  for(let m=from;m<=to;m++)sum+=baseMonthly*wiBlendMonthFactor(bb,s,m);
+  return sum;
+}
+function wiBlendCashForMonth(m,s){
+  if(!s?.wiMode) return {rev:0,proc:0};
+  const bb=mergeWiProjectBlend(s.wiProjectBlend);
+  const rev=Math.max(0,Number(bb.monthlyRevExtra)||0);
+  const proc=Math.max(0,Number(bb.monthlyProcExtra)||0);
+  if(rev<=0&&proc<=0) return {rev:0,proc:0};
+  const {from,to}=wiBlendSpan(bb,s);
+  if(m<from||m>to) return {rev:0,proc:0};
+  const f=wiBlendMonthFactor(bb,s,m);
+  return {rev:rev*f,proc:proc*f};
+}
+function wiBlendCapacityOwner(s){
+  const bb=mergeWiProjectBlend(s.wiProjectBlend);
+  const o=(bb.capacityOwner||"").trim();
+  if(o) return o;
+  return memberKey(s.team?.[0]||{})||"Team";
+}
+
 /* ── initial data ── */
 const INIT={
   name:"Mein Startup",cash:450000,pm:24,sy:2026,sm:0,mrr0:3500,orgG:5,churn:3,
-  userRole:"Leitung",currentUser:"Max",
+  userRole:ROLE_LEITUNG,currentUser:"Max",userPerms:{...DEFAULT_ADMIN_PERMS},demoPerms:{...DEFAULT_DEMO_PERMS},
   wiMode:false,
+  wiProjectBlend:{...DEFAULT_WI_PROJECT_BLEND},
   team:[
-    {id:gid(),name:"Max",role:"CEO",cost:6000,cnt:1,hw:45,dept:"Mgmt",workdays:[1,1,1,1,1,0,0]},
-    {id:gid(),name:"Lea",role:"CTO",cost:6000,cnt:1,hw:45,dept:"Tech",workdays:[1,1,1,1,1,0,0]},
-    {id:gid(),name:"Jonas",role:"Sr. Dev",cost:7500,cnt:1,hw:40,dept:"Tech",workdays:[1,1,1,1,1,0,0]},
-    {id:gid(),name:"Mia",role:"Designer",cost:5000,cnt:1,hw:40,dept:"Produkt",workdays:[1,1,1,1,1,0,0]},
-    {id:gid(),name:"Noah",role:"Sales",cost:5500,cnt:1,hw:40,dept:"Sales",workdays:[1,1,1,1,1,0,0]},
+    {id:gid(),name:"Max",role:"CEO",email:"max@firma.de",cost:6000,cnt:1,hw:45,dept:"Mgmt",workdays:[1,1,1,1,1,0,0]},
+    {id:gid(),name:"Lea",role:"CTO",email:"lea@firma.de",cost:6000,cnt:1,hw:45,dept:"Tech",workdays:[1,1,1,1,1,0,0]},
+    {id:gid(),name:"Jonas",role:"Sr. Dev",email:"jonas@firma.de",cost:7500,cnt:1,hw:40,dept:"Tech",workdays:[1,1,1,1,1,0,0]},
+    {id:gid(),name:"Mia",role:"Designer",email:"mia@firma.de",cost:5000,cnt:1,hw:40,dept:"Produkt",workdays:[1,1,1,1,1,0,0]},
+    {id:gid(),name:"Noah",role:"Sales",email:"noah@firma.de",cost:5500,cnt:1,hw:40,dept:"Sales",workdays:[1,1,1,1,1,0,0]},
   ],
   hires:[
     {id:gid(),role:"Jr. Dev",cost:4500,mo:3,on:true,hw:40,dept:"Tech",rampUp:2},
@@ -237,7 +419,7 @@ const INIT={
     {id:gid(),n:"Tech Debt",sev:2,lik:4,cat:"Produkt",src:"MVP rush",fix:"20% Refactoring"},
   ],
   projects:[
-    {id:gid(),name:"Anlage Alpha — Bau & Verkauf",status:"Aktiv",start:1,end:10,budget:45000,wi:false,baseline:null,changeLog:[],
+    {id:gid(),name:"Anlage Alpha — Demo-Projekt",demo:true,category:"Kunde",status:"Aktiv",start:1,end:10,budget:45000,wi:false,baseline:null,changeLog:[{id:gid(),at:"02.04.2026, 09:10",by:"Max",reason:"Demo-Initialisierung"}],
      tasks:[
        {id:gid(),name:"Engineering & Design",s:1,e:3,owner:"CTO",h:200,status:"In Arbeit",proc:[{item:"CAD-Software",cost:2000,mo:1}]},
        {id:gid(),name:"Beschaffung Komponenten",s:3,e:5,owner:"CEO",h:40,status:"Geplant",proc:[{item:"Kernkomponenten",cost:18000,mo:3},{item:"Elektronik",cost:5000,mo:4}]},
@@ -246,7 +428,34 @@ const INIT={
        {id:gid(),name:"Kundenschulung",s:9,e:10,owner:"Sales",h:30,status:"Geplant",proc:[]},
      ],
      milestones:[{name:"Design freeze",mo:3},{name:"Montage-Start",mo:5},{name:"FAT",mo:7},{name:"Auslieferung",mo:9}],
-     revenue:[{l:"Anzahlung",amt:20000,mo:1},{l:"Zwischenzahlung",amt:30000,mo:5},{l:"Abnahme",amt:40000,mo:9}]},
+     revenue:[{l:"Anzahlung",amt:20000,mo:1},{l:"Zwischenzahlung",amt:30000,mo:5},{l:"Abnahme",amt:40000,mo:9}],
+     pmKit:{
+       charter:{goal:"Linienfähige Kundenanlage in 10 Monaten liefern und mit Referenzprojekt Folgepipeline öffnen.",scopeIn:"Engineering, Beschaffung, Montage, FAT/SAT, Schulung und Hypercare.",scopeOut:"Serie, Ersatzteil-Logistik und globale Rollouts.",successKpis:"FAT ohne kritische Findings; Go-Live <= M10; Bruttomarge >= 30%; NPS >= 8.",sponsor:"Max (Geschäftsführung)"},
+       deliverables:[
+         {id:gid(),name:"Freigegebene Konstruktionsunterlagen",dueMo:3,owner:"CTO",status:"In Arbeit"},
+         {id:gid(),name:"Abgenommene FAT-Dokumentation",dueMo:7,owner:"Sr. Dev",status:"Geplant"},
+         {id:gid(),name:"Schulungs- und Übergabepaket",dueMo:10,owner:"Sales",status:"Geplant"}
+       ],
+       raci:[
+         {id:gid(),wp:"Engineering-Paket",r:"CTO",a:"CEO",c:"Sr. Dev",i:"Sales"},
+         {id:gid(),wp:"Beschaffung Kernkomponenten",r:"CEO",a:"CEO",c:"CTO",i:"Finance"},
+         {id:gid(),wp:"FAT + Auslieferung",r:"Sr. Dev",a:"CEO",c:"CTO",i:"Sales"}
+       ],
+       issues:[
+         {id:gid(),title:"Lieferant X bestätigt Lieferzeit nicht",owner:"CEO",status:"Offen",dueMo:4},
+         {id:gid(),title:"Testbench Kapazität in M6 begrenzt",owner:"Sr. Dev",status:"In Arbeit",dueMo:6}
+       ],
+       changeRequests:[
+         {id:gid(),title:"Zusätzliche Sensorik im Abnahmeumfang",impact:"+2 Wochen, +7.5k Einkauf",status:"Zur Freigabe"},
+         {id:gid(),title:"Erweiterte Schulungsdokumentation",impact:"+20h Sales/Enablement",status:"Entwurf"}
+       ],
+       meetings:[
+         {id:gid(),title:"Weekly Delivery",desc:"Status, Risiken, Abhängigkeiten",location:"Teams",startLocal:"2026-04-07T09:00",durationMin:45,agendaLink:"https://contoso.sharepoint.com/sites/launchpad/weekly",attendeeTeamIds:[]},
+         {id:gid(),title:"Gate-Review FAT",desc:"FAT-Readiness inkl. QA-Checkliste",location:"Werk Stuttgart",startLocal:"2026-07-02T10:30",durationMin:90,agendaLink:"https://contoso.sharepoint.com/sites/launchpad/gates",attendeeTeamIds:[]}
+       ],
+       lessons:"Frühe Lieferantenbindung hat Risiko reduziert; nächstes Projekt mit verbindlicher Vorserien-Checkliste ab M2 starten.",
+       commsCadence:"Ops Weekly dienstags 09:00, Steering monatlich (1. Donnerstag), Gate-Reviews je Meilenstein."
+     }},
   ],
   overloadWarnProjects:3,
   overloadDangerProjects:4,
@@ -332,6 +541,9 @@ function compute(s){
     s.deals.filter(d=>!d.wi||s.wiMode).forEach(d=>{d.pay?.forEach(p=>{if(p.mo===m)dr+=p.amt*(d.prob/100);});});
     let pr=0;
     s.projects.filter(p=>!p.wi||s.wiMode).forEach(proj=>{proj.revenue?.forEach(r=>{if(r.mo===m)pr+=r.amt;});});
+    const wiX=wiBlendCashForMonth(m,s);
+    pr+=wiX.rev;
+    pc+=wiX.proc;
     let fi=0;s.rounds.forEach(r=>{if(r.mo===m&&r.mo>=0)fi+=r.amt*(r.prob/100);});
     const totalIn=mrr+dr+pr+fi;cash+=totalIn-total;
     months.push({m,label:mL(m,s.sy,s.sm),short:mS(m,s.sm),tc:Math.round(tc),fc:Math.round(fc),pc:Math.round(pc),total:Math.round(total),mrr:Math.round(mrr),dr:Math.round(dr),pr:Math.round(pr),fi:Math.round(fi),totalIn:Math.round(totalIn),net:Math.round(totalIn-total),cash:Math.round(cash)});
@@ -346,6 +558,16 @@ function autoRisks(s,p){
   else if(p.rw<14)r.push({n:"Runway-Warnung",sev:3,lik:4,cat:"Finanzen",src:`${p.rw} Mo.`,fix:"Fundraising starten"});
   const tH={};const tC={};
   const allWork=[...s.deals.filter(d=>!d.wi||s.wiMode).flatMap(d=>d.work||[]),...s.projects.filter(p2=>!p2.wi||s.wiMode).flatMap(p2=>p2.tasks||[]).map(t=>({who:t.owner,h:t.h,s:t.s,e:t.e}))];
+  if(s.wiMode){
+    const bb=mergeWiProjectBlend(s.wiProjectBlend);
+    const mh=Math.max(0,Number(bb.monthlyHoursExtra)||0);
+    if(mh>0){
+      const {from,to}=wiBlendSpan(bb,s);
+      const who=wiBlendCapacityOwner(s);
+      const hSum=wiBlendWeightedMonthlySum(s,mh);
+      if(hSum>0) allWork.push({who,h:hSum,s:from,e:to+1});
+    }
+  }
   allWork.forEach(w=>{tH[w.who]=(tH[w.who]||0)+w.h;});
   s.team.forEach(t=>{tC[t.role]=effectiveWeeklyHours(t)*4.33*3*(t.cnt||1);tC[memberKey(t)]=effectiveWeeklyHours(t)*4.33*3*(t.cnt||1);});
   Object.keys(tH).forEach(p2=>{const av=tC[p2]||520;if(tH[p2]>av*0.8)r.push({n:`Überlastung: ${p2}`,sev:3,lik:4,cat:"Kapazität",src:`${Math.round(tH[p2])}h/${Math.round(av)}h`,fix:"Priorisieren oder Hire"});});
@@ -363,8 +585,19 @@ function genAI(s,p,ar){
   const wp=s.deals.reduce((a,d)=>a+d.val*(d.prob/100),0);
   tips.push({p:"info",t:`Pipeline: ${fE(wp)}`,x:`${s.deals.length} Deals, Ø ${s.deals.length?Math.round(s.deals.reduce((a,d)=>a+d.cycle,0)/s.deals.length):0} Mo. Cycle. Fokus auf 70%+ Deals.`});
   ar.forEach(r=>tips.push({p:r.sev*r.lik>=15?"high":"med",t:r.n,x:`${r.src}. ${r.fix}.`}));
-  const projCost=(s.projects||[]).reduce((a,pr)=>a+(pr.tasks||[]).reduce((b,t)=>b+((t.proc||[]).reduce((c2,p2)=>c2+(p2.cost||0),0)),0),0);
+  const projCost=(s.projects||[]).filter(p=>!p.wi||s.wiMode).reduce((a,pr)=>a+(pr.tasks||[]).reduce((b,t)=>b+((t.proc||[]).reduce((c2,p2)=>c2+(p2.cost||0),0)),0),0);
   if(projCost>0)tips.push({p:"info",t:`Projekt-Einkauf: ${fE(projCost)}`,x:"Prüfe ob Projekt-Beschaffungskosten im Cash-Plan berücksichtigt sind."});
+  if(s.wiMode){
+    const bb=mergeWiProjectBlend(s.wiProjectBlend);
+    const {from,to}=wiBlendSpan(bb,s);
+    const mr=Math.max(0,Number(bb.monthlyRevExtra)||0),mp=Math.max(0,Number(bb.monthlyProcExtra)||0),mh=Math.max(0,Number(bb.monthlyHoursExtra)||0);
+    const wr=wiBlendWeightedMonthlySum(s,mr),wp=wiBlendWeightedMonthlySum(s,mp),wh=wiBlendWeightedMonthlySum(s,mh);
+    if(wr>0||wp>0||wh>0){
+      const qs=wiBlendEffectiveQuarterPct(bb,s).join(" · ");
+      const prLab=bb.wiRampPreset==="flat"?"konstant":bb.wiRampPreset==="linear"?"linear":bb.wiRampPreset==="hockey"?"Hockey-Stick":bb.wiRampPreset==="custom"?"eigene %":"—";
+      tips.push({p:"info",t:"Plan-Zusatz (Projekte)",x:`${mL(from,s.sy,s.sm)}–${mL(to,s.sy,s.sm)}, Profil „${prLab}“: Quartals-% ${qs} (Basis100%). Summen im Zeitraum: +${fE(wr)} Erlöse, +${fE(wp)} Einkauf, +${fmt(wh)}h Engineering.`});
+    }
+  }
   const catCosts={};s.costs.forEach(c=>{catCosts[c.cat]=(catCosts[c.cat]||0)+c.amt;});
   const totalFC=s.costs.reduce((a,c)=>a+c.amt,0);
   tips.push({p:"info",t:`Fixkosten: ${fE(totalFC)}/Mo.`,x:Object.entries(catCosts).map(([k,v])=>`${k}: ${fE(v)} (${Math.round(v/totalFC*100)}%)`).join(", ")});
@@ -415,8 +648,13 @@ function projectStats(pr,s){
 }
 
 function projectPortfolioInsights(s){
-  const projects=s.projects||[];
-  const totalProjHours=projects.reduce((a,pr)=>a+(pr.tasks||[]).reduce((b,t)=>b+(t.h||0),0),0);
+  const projects=(s.projects||[]).filter(p=>!p.wi||s.wiMode);
+  let totalProjHours=projects.reduce((a,pr)=>a+(pr.tasks||[]).reduce((b,t)=>b+(t.h||0),0),0);
+  if(s.wiMode){
+    const bb=mergeWiProjectBlend(s.wiProjectBlend);
+    const mh=Math.max(0,Number(bb.monthlyHoursExtra)||0);
+    totalProjHours+=wiBlendWeightedMonthlySum(s,mh);
+  }
   const totalAvail=(s.team||[]).reduce((a,t)=>a+(effectiveWeeklyHours(t)*4.33*(s.pm||12)*(t.cnt||1)),0);
   const utilPct=totalAvail>0?Math.round(totalProjHours/totalAvail*100):0;
   const totals=projects.reduce((acc,pr)=>{
@@ -595,6 +833,13 @@ function monthWeekFlow(s,proj,mIdx){
     (pr.revenue||[]).forEach(r=>{if(r.mo===mIdx){const w=clampW(r.week)-1;weeks[w].in+=Math.round(r.amt||0);weeks[w].notes.push(`Projekt: ${pr.name||"?"}`);}});
     (pr.tasks||[]).forEach(t=>(t.proc||[]).forEach(p=>{if(p.mo===mIdx){const w=clampW(p.week)-1;weeks[w].out+=Math.round(p.cost||0);}}));
   });
+  if(s.wiMode){
+    const wx=wiBlendCashForMonth(mIdx,s);
+    if(wx.rev>0||wx.proc>0){
+      const rv=Math.round(wx.rev/4), pv=Math.round(wx.proc/4);
+      weeks.forEach(wk=>{wk.in+=rv;wk.out+=pv;wk.notes.push("Plan-Zusatz (Was-wäre-wenn)");});
+    }
+  }
   (s.rounds||[]).forEach(r=>{if(r.mo===mIdx&&r.mo>=0){const w=clampW(r.week)-1;const v=(r.amt||0)*((r.prob||0)/100);weeks[w].in+=Math.round(v);weeks[w].notes.push(`Funding: ${r.name||"Runde"}`);}});
   let cash=mIdx===0?(s.cash||0):(proj.months?.[mIdx-1]?.cash??(s.cash||0));
   const out=weeks.map(w=>{
@@ -642,8 +887,17 @@ function capacitySignals(s){
     if(overlap<=0) return;
     roleHours[who]=(roleHours[who]||0)+((totalHours||0)*(overlap/dur));
   };
-  (s.projects||[]).forEach(pr=>(pr.tasks||[]).forEach(t=>addWindowHours(t.owner,t.h,t.s,t.e)));
-  (s.deals||[]).forEach(d=>(d.work||[]).forEach(w=>addWindowHours(w.who,w.h,w.s,w.e)));
+  (s.projects||[]).filter(p=>!p.wi||s.wiMode).forEach(pr=>(pr.tasks||[]).forEach(t=>addWindowHours(t.owner,t.h,t.s,t.e)));
+  (s.deals||[]).filter(d=>!d.wi||s.wiMode).forEach(d=>(d.work||[]).forEach(w=>addWindowHours(w.who,w.h,w.s,w.e)));
+  if(s.wiMode){
+    const bb=mergeWiProjectBlend(s.wiProjectBlend);
+    const mh=Math.max(0,Number(bb.monthlyHoursExtra)||0);
+    if(mh>0){
+      const {from,to}=wiBlendSpan(bb,s);
+      const hSum=wiBlendWeightedMonthlySum(s,mh);
+      if(hSum>0) addWindowHours(wiBlendCapacityOwner(s),hSum,from,to+1);
+    }
+  }
   const signals=(s.team||[]).map(t=>{
     const planned=memberKey(t)===t.role?(roleHours[t.role]||0):((roleHours[memberKey(t)]||0)+(roleHours[t.role]||0));
     const cap=effectiveWeeklyHours(t)*4.33*horizon*(t.cnt||1);
@@ -668,13 +922,31 @@ function memberCapacityDetails(s,t){
   const projects=(s.projects||[]).filter(p=>!p.wi||s.wiMode).flatMap(p=>(p.tasks||[]).filter(tsk=>tsk.owner===personId||tsk.owner===t.role).map(tsk=>({h:tsk.h,s:tsk.s,e:tsk.e,kind:"project"})));
   const inHorizon=(w)=>Math.max(0,Math.min(horizon,w.e||0)-Math.max(0,w.s||0));
   const dealH=deals.reduce((a,w)=>{const dur=Math.max(1,(w.e||0)-(w.s||0));return a+((w.h||0)*(inHorizon(w)/dur));},0);
-  const projH=projects.reduce((a,w)=>{const dur=Math.max(1,(w.e||0)-(w.s||0));return a+((w.h||0)*(inHorizon(w)/dur));},0);
+  let projH=projects.reduce((a,w)=>{const dur=Math.max(1,(w.e||0)-(w.s||0));return a+((w.h||0)*(inHorizon(w)/dur));},0);
+  const blendWorks=[];
+  if(s.wiMode){
+    const bb=mergeWiProjectBlend(s.wiProjectBlend);
+    const mh=Math.max(0,Number(bb.monthlyHoursExtra)||0);
+    if(mh>0){
+      const who=wiBlendCapacityOwner(s);
+      if(who===personId||who===t.role){
+        const {from,to}=wiBlendSpan(bb,s);
+        const hSum=wiBlendWeightedMonthlySum(s,mh);
+        if(hSum>0){
+          const bw={h:hSum,s:from,e:to+1,kind:"blend"};
+          blendWorks.push(bw);
+          const dur=Math.max(1,(bw.e||0)-(bw.s||0));
+          projH+=(bw.h||0)*(inHorizon(bw)/dur);
+        }
+      }
+    }
+  }
   const planned=dealH+projH;
   const overtime=Math.max(0,planned-horizonAvail);
   const util=horizonAvail>0?Math.round((planned/horizonAvail)*100):0;
   const free=Math.max(0,Math.round(horizonAvail-planned));
   const monthlyLoad=Array.from({length:yearly},()=>0);
-  [...deals,...projects].forEach(w=>{
+  [...deals,...projects,...blendWorks].forEach(w=>{
     const s0=Math.max(0,Math.min(yearly-1,w.s||0));
     const e0=Math.max(s0+1,Math.min(yearly,w.e||s0+1));
     const dur=Math.max(1,e0-s0);
@@ -806,10 +1078,19 @@ function RiskMatrix({risks}){
 }
 
 /* ── main app ── */
-const TABS=[{id:"dash",l:"Dashboard"},{id:"kpi",l:"KPIs"},{id:"cash",l:"Cashflow"},{id:"sales",l:"Sales"},{id:"cap",l:"Mitarbeitende"},{id:"proj",l:"Projekte"},{id:"fund",l:"Finanzierung"},{id:"risk",l:"Risiken"},{id:"ai",l:"AI Copilot"},{id:"survey",l:"Umfragen"},{id:"onedrive",l:"OneDrive"},{id:"set",l:"Settings"}];
+const TABS=[{id:"dash",l:"Dashboard"},{id:"kpi",l:"KPIs"},{id:"cash",l:"Cashflow"},{id:"sales",l:"Sales"},{id:"buy",l:"Einkauf"},{id:"cap",l:"Mitarbeitende"},{id:"proj",l:"Projekte"},{id:"fund",l:"Finanzierung"},{id:"risk",l:"Risiken"},{id:"ai",l:"AI Copilot"},{id:"survey",l:"Umfragen"},{id:"onedrive",l:"OneDrive"},{id:"set",l:"Settings"}];
 const CAP_TABS=[{id:"people",l:"Mitarbeitende"},{id:"capacity",l:"Kapazität"},{id:"hours",l:"Arbeitszeiten"}];
 const CASH_TABS=[{id:"plan",l:"Übersicht"},{id:"exp",l:"Ausgaben"},{id:"inc",l:"Einnahmen"},{id:"ledger",l:"Kontobewegungen"}];
 const SALES_TABS=[{id:"pipeline",l:"Pipeline"},{id:"contacts",l:"Kontakte"},{id:"companies",l:"Unternehmen"},{id:"activities",l:"Aktivitäten"}];
+const BUY_TABS=[{id:"overview",l:"Übersicht"},{id:"req",l:"Anforderung"},{id:"orders",l:"Einkauf"},{id:"receipt",l:"Eingang & Rechnung"},{id:"suppliers",l:"Lieferanten"}];
+const BUY_STATUS_OPTIONS=[...PURCHASE_ORDER_STATUS_OPTIONS];
+const PROC_HEADERS=["purchase_no","project_id","project_name","supplier","description","amount","currency","purchased_at","where_bought","status","delivery_date","confirmed_by","notes"];
+const PROC_AUDIT_HEADERS=PURCHASING_AUDIT_HEADERS;
+const REQ_STATUS_OPTIONS=[...PURCHASE_REQUEST_STATUS_OPTIONS];
+const REQ_HEADERS=["req_no","project_id","project_name","title","description","estimated_amount","currency","needed_by","requester","status","reviewer","review_comment","approved_at","created_at"];
+const SUPPLIER_HEADERS=["supplier_no","name","status","contact","email","phone","payment_terms","notes","created_at"];
+const INVOICE_HEADERS=["invoice_no","purchase_no","project_id","supplier","invoice_amount","currency","invoice_date","due_date","payment_status","deviation_amount","match_status","notes","created_at"];
+const PROJECT_CATEGORIES=["Produkt","Kunde","Intern","Operations","Forschung"];
 const PROJECT_STREAMS=["Mechanik","Elektrik","Software","Integration","Inbetriebnahme","Einkauf","Management"];
 function getProjectStreams(pr){
   const custom=(pr?.customStreams||[]).map(x=>`${x}`.trim()).filter(Boolean);
@@ -817,13 +1098,724 @@ function getProjectStreams(pr){
 }
 
 export default function App(){
-  const [s,setS]=useState(null);const [tab,setTab]=useState("dash");const [loading,setLd]=useState(true);const [modal,setModal]=useState(null);const [catOpen,setCatOpen]=useState(null);const [capTab,setCapTab]=useState("people");const [projTabs,setProjTabs]=useState({});const [deptOpen,setDeptOpen]=useState({});const [capMonth,setCapMonth]=useState(0);const [capWeek,setCapWeek]=useState(0);const [capDay,setCapDay]=useState(0);const [projEditVis,setProjEditVis]=useState({});const [projView,setProjView]=useState({});  const [projComplexity,setProjComplexity]=useState({});const [expertSim,setExpertSim]=useState({});
+  const [s,setS]=useState(null);const [tab,setTab]=useState("dash");const [loading,setLd]=useState(true);const [modal,setModal]=useState(null);const [catOpen,setCatOpen]=useState(null);const [capTab,setCapTab]=useState("people");const [projTabs,setProjTabs]=useState({});const [deptOpen,setDeptOpen]=useState({});const [capMonth,setCapMonth]=useState(0);const [capWeek,setCapWeek]=useState(0);const [capDay,setCapDay]=useState(0);const [projView,setProjView]=useState({});const [projEditTab,setProjEditTab]=useState({}); const [projComplexity,setProjComplexity]=useState({});const [expertSim,setExpertSim]=useState({});
   const [cashSubTab,setCashSubTab]=useState("plan");
   const [salesSubTab,setSalesSubTab]=useState("pipeline");
+  const [buySubTab,setBuySubTab]=useState("overview");
+  const [session,setSession]=useState(null);
+  const [authLoading,setAuthLoading]=useState(true);
+  const [authBusy,setAuthBusy]=useState(false);
+  const [authMode,setAuthMode]=useState("login");
+  const [isRecoveryFlow,setIsRecoveryFlow]=useState(false);
+  const [authEmail,setAuthEmail]=useState("");
+  const [authPassword,setAuthPassword]=useState("");
+  const [authPassword2,setAuthPassword2]=useState("");
+  const [authInfo,setAuthInfo]=useState("");
+  const [authErr,setAuthErr]=useState("");
+  const [profileLoading,setProfileLoading]=useState(true);
+  const [adminUsers,setAdminUsers]=useState([]);
+  const [adminLoading,setAdminLoading]=useState(false);
+  const [adminErr,setAdminErr]=useState("");
+  const [adminBusyUser,setAdminBusyUser]=useState("");
+  const [adminPermUserId,setAdminPermUserId]=useState("");
+  const [adminPermDraft,setAdminPermDraft]=useState({...DEFAULT_EMPLOYEE_PERMS});
+  const [inviteEmail,setInviteEmail]=useState("");
+  const [inviteName,setInviteName]=useState("");
+  const [inviteRole,setInviteRole]=useState(ROLE_MITARBEITEND);
+  const [inviteBusy,setInviteBusy]=useState(false);
+  const [inviteMsg,setInviteMsg]=useState("");
+  const [directoryRows,setDirectoryRows]=useState([]);
+  const [directoryLoading,setDirectoryLoading]=useState(false);
+  const [directoryErr,setDirectoryErr]=useState("");
+  const [dirForm,setDirForm]=useState({id:"",full_name:"",email:"",job_title:"",department:DEPARTMENT_OPTIONS[1],weekly_hours:40,monthly_cost:5000,active:true});
+  const [dirBusy,setDirBusy]=useState(false);
+  const [procPurchases,setProcPurchases]=useState([]);
+  const [procLoading,setProcLoading]=useState(false);
+  const [procErr,setProcErr]=useState("");
+  const [procMsg,setProcMsg]=useState("");
+  const [procForm,setProcForm]=useState({project_id:"",supplier:"",description:"",amount:0,currency:"EUR",purchased_at:todayIsoDate(),where_bought:"",status:"bestellt",delivery_date:"",confirmed_by:"",notes:""});
+  const [procBusy,setProcBusy]=useState(false);
+  const [procSearch,setProcSearch]=useState("");
+  const [procStatusFilter,setProcStatusFilter]=useState("alle");
+  const [reqRows,setReqRows]=useState([]);
+  const [reqLoading,setReqLoading]=useState(false);
+  const [reqErr,setReqErr]=useState("");
+  const [reqMsg,setReqMsg]=useState("");
+  const [reqBusy,setReqBusy]=useState(false);
+  const [reqSearch,setReqSearch]=useState("");
+  const [reqStatusFilter,setReqStatusFilter]=useState("alle");
+  const [reqForm,setReqForm]=useState({project_id:"",title:"",description:"",estimated_amount:0,currency:"EUR",needed_by:todayIsoDate()});
+  const [supplierRows,setSupplierRows]=useState([]);
+  const [supplierLoading,setSupplierLoading]=useState(false);
+  const [supplierErr,setSupplierErr]=useState("");
+  const [supplierMsg,setSupplierMsg]=useState("");
+  const [supplierBusy,setSupplierBusy]=useState(false);
+  const [supplierSearch,setSupplierSearch]=useState("");
+  const [supplierForm,setSupplierForm]=useState({name:"",status:"aktiv",contact:"",email:"",phone:"",payment_terms:"30 Tage",notes:""});
+  const [invRows,setInvRows]=useState([]);
+  const [invLoading,setInvLoading]=useState(false);
+  const [invErr,setInvErr]=useState("");
+  const [invMsg,setInvMsg]=useState("");
+  const [invBusy,setInvBusy]=useState(false);
+  const [invForm,setInvForm]=useState({purchase_no:"",invoice_amount:0,currency:"EUR",invoice_date:todayIsoDate(),due_date:"",payment_status:"offen",notes:""});
+  const [receiptPurchaseNo,setReceiptPurchaseNo]=useState("");
+  const [receiptStatus,setReceiptStatus]=useState("erhalten");
+  const [procAuditRows,setProcAuditRows]=useState([]);
+  const [procAuditLoading,setProcAuditLoading]=useState(false);
+  const [procAuditErr,setProcAuditErr]=useState("");
+  const [exportBusy,setExportBusy]=useState(false);
+  const [hardLoadFallback,setHardLoadFallback]=useState(false);
 
-  useEffect(()=>{(async()=>{try{const r=await window.storage.get("lp-v5");if(r?.value){const parsed=JSON.parse(r.value);if(!Array.isArray(parsed.companies))parsed.companies=JSON.parse(JSON.stringify(INIT.companies||[]));if(!Array.isArray(parsed.contacts))parsed.contacts=JSON.parse(JSON.stringify(INIT.contacts||[]));setS(parsed);}else setS(INIT);}catch(e){setS(INIT);}setLd(false);})();},[]);
-  useEffect(()=>{if(!s||loading)return;const t=setTimeout(async()=>{try{await window.storage.set("lp-v5",JSON.stringify(s));}catch(e){}},500);return ()=>clearTimeout(t);},[s,loading]);
   const up=useCallback(fn=>{setS(prev=>{const n=JSON.parse(JSON.stringify(prev));fn(n);return n;});},[]);
+  useEffect(()=>{
+    let live=true;
+    const timeoutMs=6000;
+    const timeout=new Promise((_,reject)=>setTimeout(()=>reject(new Error("Supabase-Login Timeout")),timeoutMs));
+    Promise.race([supabase.auth.getSession(),timeout]).then((res)=>{
+      if(!live) return;
+      const out=typeof res==="object"&&res?res:{};
+      if(out.error) setAuthErr(out.error.message||"Session konnte nicht geladen werden.");
+      setSession(out?.data?.session||null);
+      setAuthLoading(false);
+    }).catch(()=>{
+      if(!live) return;
+      setSession(null);
+      setAuthErr("Login-Server nicht erreichbar. Bitte neu laden oder Internet/VPN pruefen.");
+      setAuthLoading(false);
+    });
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,nextSession)=>{
+      setSession(nextSession||null);
+    });
+    return ()=>{live=false;subscription?.unsubscribe();};
+  },[]);
+  useEffect(()=>{
+    if(typeof window==="undefined") return;
+    const hash=window.location.hash||"";
+    if(hash.includes("type=recovery")){
+      setIsRecoveryFlow(true);
+      setAuthMode("recovery");
+      setAuthInfo("Bitte neues Passwort vergeben.");
+      setAuthErr("");
+    }
+  },[]);
+  useEffect(()=>{
+    const timer=setTimeout(()=>{
+      setHardLoadFallback(true);
+      setAuthLoading(false);
+      setProfileLoading(false);
+      setLd(false);
+      setS(prev=>prev||INIT);
+      setAuthErr(prev=>prev||"Start hat zu lange gedauert. App wurde im Fallback-Modus geladen.");
+    },9000);
+    return ()=>clearTimeout(timer);
+  },[]);
+  useEffect(()=>{
+    let live=true;
+    async function syncProfileRole(){
+      if(authMode==="recovery"||isRecoveryFlow){
+        if(live) setProfileLoading(false);
+        return;
+      }
+      if(!session?.user){
+        if(live) setProfileLoading(false);
+        return;
+      }
+      if(live) setProfileLoading(true);
+      const fallbackName=(session.user.email||"Nutzer").split("@")[0];
+      try{
+        const profileReq=supabase.from(USER_PROFILE_TABLE).select("role,display_name,permissions").eq("user_id",session.user.id).maybeSingle();
+        const timeout=new Promise((_,reject)=>setTimeout(()=>reject(new Error("profile-timeout")),5000));
+        const res=await Promise.race([profileReq,timeout]);
+        const {data:row,error}=res||{};
+        if(error) throw error;
+        let role=appRoleFromDb(row?.role);
+        let displayName=(row?.display_name||"").trim()||fallbackName;
+        let userPerms=normalizedPerms(row?.permissions,role);
+        if(!row){
+          const {error:insertError}=await supabase.from(USER_PROFILE_TABLE).insert({
+            user_id:session.user.id,
+            email:session.user.email||"",
+            role:"mitarbeiter",
+            display_name:displayName,
+            permissions:{...DEFAULT_EMPLOYEE_PERMS},
+          });
+          if(insertError) throw insertError;
+          role=ROLE_MITARBEITEND;
+          userPerms={...DEFAULT_EMPLOYEE_PERMS};
+        }
+        setS(prev=>{
+          if(!prev) return prev;
+          const n=JSON.parse(JSON.stringify(prev));
+          n.userRole=role;
+          n.currentUser=displayName;
+          n.userPerms=userPerms;
+          return n;
+        });
+        if(live) setAuthErr("");
+      }catch(e){
+        // Fallback bleibt sicher auf Mitarbeiter, falls Profile-Tabelle noch fehlt.
+        setS(prev=>{
+          if(!prev) return prev;
+          const n=JSON.parse(JSON.stringify(prev));
+          n.userRole=ROLE_MITARBEITEND;
+          n.currentUser=fallbackName;
+          n.userPerms={...DEFAULT_EMPLOYEE_PERMS};
+          return n;
+        });
+        if(live) setAuthErr("Rollenprofil fehlt/inkompatibel. Bitte SQL-Migration fuer user_profiles ausfuehren.");
+      }
+      if(live) setProfileLoading(false);
+    }
+    syncProfileRole();
+    return ()=>{live=false;};
+  },[session?.user?.id,session?.user?.email,authMode,isRecoveryFlow]);
+  useEffect(()=>{(async()=>{
+    try{
+      const hasStorage=typeof window!=="undefined"&&window.storage&&typeof window.storage.get==="function";
+      if(!hasStorage){setS(INIT);return;}
+      const timeout=new Promise((_,reject)=>setTimeout(()=>reject(new Error("storage-timeout")),1800));
+      const r=await Promise.race([window.storage.get("lp-v5"),timeout]);
+      if(r?.value){
+        const parsed=JSON.parse(r.value);
+        if(!Array.isArray(parsed.companies))parsed.companies=JSON.parse(JSON.stringify(INIT.companies||[]));
+        if(!Array.isArray(parsed.contacts))parsed.contacts=JSON.parse(JSON.stringify(INIT.contacts||[]));
+        parsed.demoPerms=typeof parsed.demoPerms==="object"&&parsed.demoPerms?{...DEFAULT_DEMO_PERMS,...parsed.demoPerms}:{...DEFAULT_DEMO_PERMS};
+        parsed.wiProjectBlend=mergeWiProjectBlend(parsed.wiProjectBlend);
+        setS(parsed);
+      }else setS(INIT);
+    }catch(e){setS(INIT);}
+    setLd(false);
+  })();},[]);
+  useEffect(()=>{if(!s||loading)return;if(s.userRole===ROLE_DEMO&&!demoPermOn(s,"wiMode")&&s.wiMode)up(x=>{x.wiMode=false;});},[s,loading,up]);
+  useEffect(()=>{if(!s||loading)return;if(!roleTabVisible(s,tab)){const f=TABS.find(t=>roleTabVisible(s,t.id));if(f)setTab(f.id);}},[s,tab,loading]);
+  useEffect(()=>{if(!s||loading)return;const t=setTimeout(async()=>{try{await window.storage.set("lp-v5",JSON.stringify(s));}catch(e){}},500);return ()=>clearTimeout(t);},[s,loading]);
+  const loadAdminUsers=useCallback(async()=>{
+    if(!session?.user||s?.userRole!==ROLE_LEITUNG) return;
+    setAdminLoading(true);
+    setAdminErr("");
+    const {data,error}=await supabase.from(USER_PROFILE_TABLE).select("user_id,email,display_name,role,permissions,created_at").order("created_at",{ascending:true});
+    if(error){
+      setAdminErr(error.message||"Nutzer konnten nicht geladen werden.");
+      setAdminUsers([]);
+    }else{
+      setAdminUsers(Array.isArray(data)?data:[]);
+    }
+    setAdminLoading(false);
+  },[session?.user,s?.userRole]);
+  useEffect(()=>{
+    if(tab==="set"&&s?.userRole===ROLE_LEITUNG) loadAdminUsers();
+  },[tab,s?.userRole,loadAdminUsers]);
+  const changeAdminRole=useCallback(async(userId,nextRole)=>{
+    if(!userId||!nextRole||s?.userRole!==ROLE_LEITUNG) return;
+    setAdminBusyUser(userId);
+    setAdminErr("");
+    const dbRole=nextRole===ROLE_LEITUNG?"admin":"mitarbeiter";
+    const nextPerms=normalizedPerms({},appRoleFromDb(dbRole));
+    const {error}=await supabase.from(USER_PROFILE_TABLE).update({role:dbRole,permissions:nextPerms}).eq("user_id",userId);
+    if(error){
+      setAdminErr(error.message||"Rolle konnte nicht aktualisiert werden.");
+    }else{
+      setAdminUsers(prev=>(prev||[]).map(u=>u.user_id===userId?{...u,role:dbRole,permissions:nextPerms}:u));
+      if(session?.user?.id===userId){
+        setS(prev=>{
+          if(!prev) return prev;
+          const n=JSON.parse(JSON.stringify(prev));
+          n.userRole=appRoleFromDb(dbRole);
+          n.userPerms=nextPerms;
+          return n;
+        });
+      }
+    }
+    setAdminBusyUser("");
+  },[s?.userRole,session?.user?.id]);
+  const saveAdminPerms=useCallback(async()=>{
+    if(!adminPermUserId||s?.userRole!==ROLE_LEITUNG) return;
+    setAdminBusyUser(adminPermUserId);
+    setAdminErr("");
+    const {error}=await supabase.from(USER_PROFILE_TABLE).update({permissions:adminPermDraft}).eq("user_id",adminPermUserId);
+    if(error){
+      setAdminErr(error.message||"Berechtigungen konnten nicht gespeichert werden.");
+    }else{
+      setAdminUsers(prev=>(prev||[]).map(u=>u.user_id===adminPermUserId?{...u,permissions:adminPermDraft}:u));
+      if(session?.user?.id===adminPermUserId){
+        setS(prev=>{
+          if(!prev) return prev;
+          const n=JSON.parse(JSON.stringify(prev));
+          n.userPerms=adminPermDraft;
+          return n;
+        });
+      }
+    }
+    setAdminBusyUser("");
+  },[adminPermUserId,adminPermDraft,s?.userRole,session?.user?.id]);
+  const sendInvite=useCallback(async()=>{
+    if(s?.userRole!==ROLE_LEITUNG||inviteBusy) return;
+    const email=inviteEmail.trim();
+    if(!email){setInviteMsg("Bitte E-Mail eintragen.");return;}
+    setInviteBusy(true);
+    setInviteMsg("");
+    const {error}=await supabase.auth.signInWithOtp({
+      email,
+      options:{shouldCreateUser:true,emailRedirectTo:window.location.origin},
+    });
+    if(error){
+      setInviteMsg(`Einladung fehlgeschlagen: ${error.message}`);
+    }else{
+      setInviteMsg(`Einladung an ${email} gesendet. Rolle danach im Panel setzen: ${inviteRole}.`);
+      setInviteEmail("");
+      setInviteName("");
+    }
+    setInviteBusy(false);
+  },[s?.userRole,inviteBusy,inviteEmail,inviteRole]);
+  const loadDirectory=useCallback(async()=>{
+    if(s?.userRole!==ROLE_LEITUNG) return;
+    setDirectoryLoading(true);
+    setDirectoryErr("");
+    const {data,error}=await supabase.from(EMPLOYEE_DIRECTORY_TABLE).select("*").order("full_name",{ascending:true});
+    if(error){
+      setDirectoryRows([]);
+      setDirectoryErr(error.message||"Mitarbeiter-Stammdaten konnten nicht geladen werden.");
+    }else{
+      setDirectoryRows(Array.isArray(data)?data:[]);
+    }
+    setDirectoryLoading(false);
+  },[s?.userRole]);
+  const saveDirectoryRow=useCallback(async()=>{
+    if(s?.userRole!==ROLE_LEITUNG||dirBusy) return;
+    const nm=(dirForm.full_name||"").trim();
+    const em=(dirForm.email||"").trim();
+    if(!nm||!em){
+      setDirectoryErr("Bitte Name und E-Mail eintragen.");
+      return;
+    }
+    setDirBusy(true);
+    setDirectoryErr("");
+    const payload={
+      full_name:nm,
+      email:em,
+      job_title:(dirForm.job_title||"").trim(),
+      department:(dirForm.department||DEPARTMENT_OPTIONS[1]).trim()||DEPARTMENT_OPTIONS[1],
+      weekly_hours:Math.max(1,Number(dirForm.weekly_hours)||40),
+      monthly_cost:Math.max(0,Number(dirForm.monthly_cost)||0),
+      active:!!dirForm.active,
+    };
+    let error=null;
+    if(dirForm.id){
+      ({error}=await supabase.from(EMPLOYEE_DIRECTORY_TABLE).update(payload).eq("id",dirForm.id));
+    }else{
+      ({error}=await supabase.from(EMPLOYEE_DIRECTORY_TABLE).insert(payload));
+    }
+    if(error){
+      setDirectoryErr(error.message||"Speichern fehlgeschlagen.");
+    }else{
+      setDirForm({id:"",full_name:"",email:"",job_title:"",department:DEPARTMENT_OPTIONS[1],weekly_hours:40,monthly_cost:5000,active:true});
+      await loadDirectory();
+    }
+    setDirBusy(false);
+  },[s?.userRole,dirBusy,dirForm,loadDirectory]);
+  const deleteDirectoryRow=useCallback(async(row)=>{
+    if(s?.userRole!==ROLE_LEITUNG||!row?.id) return;
+    const label=(row.full_name||row.email||"diesen Eintrag").trim();
+    if(!window.confirm(`Mitarbeiter "${label}" wirklich loeschen?`)) return;
+    setDirBusy(true);
+    setDirectoryErr("");
+    const {error}=await supabase.from(EMPLOYEE_DIRECTORY_TABLE).delete().eq("id",row.id);
+    if(error){
+      setDirectoryErr(error.message||"Loeschen fehlgeschlagen.");
+    }else{
+      if(dirForm.id===row.id){
+        setDirForm({id:"",full_name:"",email:"",job_title:"",department:DEPARTMENT_OPTIONS[1],weekly_hours:40,monthly_cost:5000,active:true});
+      }
+      await loadDirectory();
+    }
+    setDirBusy(false);
+  },[s?.userRole,dirForm.id,loadDirectory]);
+  const addDirectoryPersonToTeam=useCallback((row)=>{
+    if(!row||!roleCanEdit(s)) return;
+    const name=(row.full_name||"").trim();
+    if(!name) return;
+    up(x=>{
+      if(!Array.isArray(x.team)) x.team=[];
+      const exists=(x.team||[]).some(t=>(memberKey(t)||"").trim().toLowerCase()===name.toLowerCase()||((t.email||"").trim().toLowerCase()===String(row.email||"").trim().toLowerCase()));
+      if(exists) return;
+      x.team.push({
+        id:gid(),
+        name,
+        role:(row.job_title||"Mitarbeiter").trim()||"Mitarbeiter",
+        email:(row.email||"").trim(),
+        cost:Math.max(0,Number(row.monthly_cost)||0),
+        cnt:1,
+        hw:Math.max(1,Number(row.weekly_hours)||40),
+        dept:(row.department||"Team").trim()||"Team",
+        workdays:[1,1,1,1,1,0,0],
+      });
+    });
+  },[s,up]);
+  useEffect(()=>{
+    if(tab==="set"&&s?.userRole===ROLE_LEITUNG) loadDirectory();
+  },[tab,s?.userRole,loadDirectory]);
+  const loadProcurement=useCallback(async()=>{
+    if(!session?.user) return;
+    setProcLoading(true);
+    setProcErr("");
+    try{
+      const rows=await purchasingExcelRepository.readPurchaseOrders();
+      if(rows.length<=1){setProcPurchases([]);setProcLoading(false);return;}
+      const header=(rows[0]||[]).map(x=>String(x||"").trim().toLowerCase());
+      const idx=(k)=>header.indexOf(k);
+      const mapped=rows.slice(1).filter(r=>Array.isArray(r)&&r.some(v=>String(v||"").trim()!=="")).map((r,i)=>({
+        id:`excel-${i}`,
+        excel_row:i+2,
+        purchase_no:r[idx("purchase_no")]??"",
+        project_id:r[idx("project_id")]??"",
+        project_name:r[idx("project_name")]??"",
+        supplier:r[idx("supplier")]??"",
+        description:r[idx("description")]??"",
+        amount:Number(r[idx("amount")]||0),
+        currency:r[idx("currency")]||"EUR",
+        purchased_at:r[idx("purchased_at")]||"",
+        where_bought:r[idx("where_bought")]??"",
+        status:r[idx("status")]||"offen",
+        delivery_date:r[idx("delivery_date")]||"",
+        confirmed_by:r[idx("confirmed_by")]||"",
+        notes:r[idx("notes")]??"",
+      })).sort((a,b)=>String(b.purchased_at).localeCompare(String(a.purchased_at)));
+      setProcPurchases(mapped);
+    }catch(e){
+      setProcErr(e?.message||"Einkaufsdaten konnten nicht aus Excel geladen werden.");
+      setProcPurchases([]);
+    }
+    setProcLoading(false);
+  },[session?.user]);
+  const createPurchase=useCallback(async()=>{
+    if(!session?.user||procBusy) return;
+    setProcBusy(true);
+    setProcErr("");
+    setProcMsg("");
+    try{
+      const res=await purchasingService.createPurchase(procForm,{
+        user:{role:s?.userRole,userPerms:s?.userPerms,demoPerms:s?.demoPerms},
+        actorId:s?.currentUser||session?.user?.email||"",
+        projects:s?.projects||[],
+      },{existingOrders:procPurchases||[],headers:PROC_HEADERS});
+      const purchaseNo=res?.purchaseNo||"EK";
+      setProcMsg(`Einkauf ${purchaseNo} angelegt.`);
+      setProcForm(prev=>({...prev,supplier:"",description:"",amount:0,where_bought:"",status:"bestellt",delivery_date:"",confirmed_by:"",notes:""}));
+      await loadProcurement();
+    }catch(e){
+      setProcErr(e?.message||"Einkauf konnte nicht in Excel geschrieben werden.");
+    }
+    setProcBusy(false);
+  },[session?.user,procBusy,procForm,procPurchases,loadProcurement,s?.userRole,s?.userPerms,s?.demoPerms,s?.currentUser,s?.projects]);
+  const loadRequisitions=useCallback(async()=>{
+    if(!session?.user) return;
+    setReqLoading(true);
+    setReqErr("");
+    try{
+      const rows=await purchasingExcelRepository.readPurchaseRequests();
+      if(rows.length<=1){setReqRows([]);setReqLoading(false);return;}
+      const header=(rows[0]||[]).map(x=>String(x||"").trim().toLowerCase());
+      const idx=(k)=>header.indexOf(k);
+      const mapped=rows.slice(1).filter(r=>Array.isArray(r)&&r.some(v=>String(v||"").trim()!=="")).map((r,i)=>({
+        id:`req-${i}`,
+        excel_row:i+2,
+        req_no:r[idx("req_no")]??"",
+        project_id:r[idx("project_id")]??"",
+        project_name:r[idx("project_name")]??"",
+        title:r[idx("title")]??"",
+        description:r[idx("description")]??"",
+        estimated_amount:Number(r[idx("estimated_amount")]||0),
+        currency:r[idx("currency")]||"EUR",
+        needed_by:r[idx("needed_by")]||"",
+        requester:r[idx("requester")]||"",
+        status:r[idx("status")]||"Entwurf",
+        reviewer:r[idx("reviewer")]||"",
+        review_comment:r[idx("review_comment")]||"",
+        approved_at:r[idx("approved_at")]||"",
+        created_at:r[idx("created_at")]||"",
+      })).sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
+      setReqRows(mapped);
+    }catch(e){
+      setReqErr(e?.message||"Bestellanforderungen konnten nicht geladen werden.");
+      setReqRows([]);
+    }
+    setReqLoading(false);
+  },[session?.user]);
+  const createRequisition=useCallback(async(status="eingereicht")=>{
+    if(!session?.user||reqBusy) return;
+    setReqBusy(true);
+    setReqErr("");
+    setReqMsg("");
+    try{
+      const res=await purchasingService.createPurchaseRequest(reqForm,{
+        user:{role:s?.userRole,userPerms:s?.userPerms,demoPerms:s?.demoPerms},
+        actorId:s?.currentUser||session?.user?.email||"",
+        projects:s?.projects||[],
+      },{existingRequests:reqRows||[],headers:REQ_HEADERS,status});
+      const reqNo=res?.reqNo||"BANF";
+      setReqMsg(`${reqNo} gespeichert (${status}).`);
+      setReqForm(prev=>({...prev,title:"",description:"",estimated_amount:0}));
+      await loadRequisitions();
+    }catch(e){
+      setReqErr(e?.message||"Bestellanforderung konnte nicht gespeichert werden.");
+    }
+    setReqBusy(false);
+  },[session?.user,reqBusy,reqForm,reqRows,s?.userRole,s?.userPerms,s?.demoPerms,s?.currentUser,s?.projects,loadRequisitions]);
+  const updateReqStatus=useCallback(async(row,nextStatus)=>{
+    if(!row?.excel_row) return;
+    setReqBusy(true);
+    setReqErr("");
+    setReqMsg("");
+    const reviewComment=window.prompt("Kommentar (optional):")||"";
+    try{
+      await purchasingService.updatePurchaseRequestStatus({
+        req_no:row.req_no,
+        project_id:row.project_id,
+        excel_row:row.excel_row,
+        fromStatus:row.status||"Entwurf",
+        toStatus:nextStatus,
+        reviewComment,
+      },{
+        user:{role:s?.userRole,userPerms:s?.userPerms,demoPerms:s?.demoPerms},
+        actorId:s?.currentUser||session?.user?.email||"",
+      });
+      setReqMsg(`${row.req_no} → ${nextStatus}`);
+      await loadRequisitions();
+    }catch(_e){
+      setReqErr("Statusänderung der Bestellanforderung fehlgeschlagen.");
+    }
+    setReqBusy(false);
+  },[s?.userRole,s?.userPerms,s?.demoPerms,s?.currentUser,session?.user?.email,loadRequisitions]);
+  const createPurchaseFromReq=useCallback(async(row)=>{
+    if(!row||row.status!=="freigegeben"||!roleCanEdit(s)) return;
+    const nextNo=(procPurchases||[]).reduce((m,p)=>{
+      const n=Number(String(p.purchase_no||"").replace(/[^\d]/g,""))||0;
+      return Math.max(m,n);
+    },0)+1;
+    const purchaseNo=`EK-${String(nextNo).padStart(5,"0")}`;
+    const existing=(procPurchases||[]).length;
+    const ensureHeader=existing===0;
+    if(ensureHeader){
+      try{await purchasingExcelRepository.ensurePurchaseOrdersHeader([],PROC_HEADERS);}catch(_e){setReqErr("Einkaufsheader fehlt und konnte nicht angelegt werden.");return;}
+    }
+    const rowNo=(ensureHeader?2:existing+2);
+    try{
+      await purchasingExcelRepository.appendPurchaseOrderAtRow(rowNo,[[
+        purchaseNo,row.project_id,row.project_name||"",row.supplier||"",row.title||row.description||"",Number(row.estimated_amount)||0,row.currency||"EUR",todayIsoDate(),"","bestellt",row.needed_by||"",s?.currentUser||session?.user?.email||"",`aus ${row.req_no}`
+      ]]);
+    }catch(_e){setReqErr("Einkauf aus Bestellanforderung konnte nicht erstellt werden.");return;}
+    try{assertValidPurchaseRequestTransition(row.status,"umgewandelt in Bestellung");}catch(_e){setReqErr("Ungültiger Statuswechsel für BANF.");return;}
+    await updateReqStatus(row,"umgewandelt in Bestellung");
+    await loadProcurement();
+    setReqMsg(`${row.req_no} wurde in ${purchaseNo} umgewandelt.`);
+  },[procPurchases,s,session?.user?.email,updateReqStatus,loadProcurement]);
+  const loadSuppliers=useCallback(async()=>{
+    if(!session?.user) return;
+    setSupplierLoading(true);
+    setSupplierErr("");
+    try{
+      const rows=await purchasingExcelRepository.readSuppliers();
+      if(rows.length<=1){setSupplierRows([]);setSupplierLoading(false);return;}
+      const h=(rows[0]||[]).map(x=>String(x||"").trim().toLowerCase());
+      const idx=(k)=>h.indexOf(k);
+      const mapped=rows.slice(1).filter(r=>Array.isArray(r)&&r.some(v=>String(v||"").trim()!=="")).map((r,i)=>({
+        id:`sup-${i}`,
+        excel_row:i+2,
+        supplier_no:r[idx("supplier_no")]??"",
+        name:r[idx("name")]??"",
+        status:(r[idx("status")]??"aktiv")||"aktiv",
+        contact:r[idx("contact")]??"",
+        email:r[idx("email")]??"",
+        phone:r[idx("phone")]??"",
+        payment_terms:r[idx("payment_terms")]??"",
+        notes:r[idx("notes")]??"",
+        created_at:r[idx("created_at")]??"",
+      })).sort((a,b)=>String(a.name).localeCompare(String(b.name),"de"));
+      setSupplierRows(mapped);
+    }catch(e){
+      setSupplierErr(e?.message||"Lieferanten konnten nicht geladen werden.");
+      setSupplierRows([]);
+    }
+    setSupplierLoading(false);
+  },[session?.user]);
+  const createSupplier=useCallback(async()=>{
+    if(!session?.user||supplierBusy) return;
+    setSupplierBusy(true);
+    setSupplierErr("");
+    setSupplierMsg("");
+    try{
+      const res=await purchasingService.createSupplier(supplierForm,{
+        user:{role:s?.userRole,userPerms:s?.userPerms,demoPerms:s?.demoPerms},
+        actorId:s?.currentUser||session?.user?.email||"",
+      },{existingSuppliers:supplierRows||[],headers:SUPPLIER_HEADERS});
+      const supplierNo=res?.supplierNo||"L";
+      setSupplierMsg(`${supplierNo} angelegt.`);
+      setSupplierForm({name:"",status:"aktiv",contact:"",email:"",phone:"",payment_terms:"30 Tage",notes:""});
+      await loadSuppliers();
+    }catch(e){
+      setSupplierErr(e?.message||"Lieferant konnte nicht gespeichert werden.");
+    }
+    setSupplierBusy(false);
+  },[session?.user,supplierBusy,supplierForm,supplierRows,loadSuppliers,s?.userRole,s?.userPerms,s?.demoPerms,s?.currentUser]);
+  const loadInvoices=useCallback(async()=>{
+    if(!session?.user) return;
+    setInvLoading(true);
+    setInvErr("");
+    try{
+      const rows=await purchasingExcelRepository.readInvoices();
+      if(rows.length<=1){setInvRows([]);setInvLoading(false);return;}
+      const h=(rows[0]||[]).map(x=>String(x||"").trim().toLowerCase());
+      const idx=(k)=>h.indexOf(k);
+      const mapped=rows.slice(1).filter(r=>Array.isArray(r)&&r.some(v=>String(v||"").trim()!=="")).map((r,i)=>({
+        id:`inv-${i}`,
+        invoice_no:r[idx("invoice_no")]??"",
+        purchase_no:r[idx("purchase_no")]??"",
+        project_id:r[idx("project_id")]??"",
+        supplier:r[idx("supplier")]??"",
+        invoice_amount:Number(r[idx("invoice_amount")]||0),
+        currency:r[idx("currency")]||"EUR",
+        invoice_date:r[idx("invoice_date")]||"",
+        due_date:r[idx("due_date")]||"",
+        payment_status:r[idx("payment_status")]||"offen",
+        deviation_amount:Number(r[idx("deviation_amount")]||0),
+        match_status:r[idx("match_status")]||"ok",
+        notes:r[idx("notes")]??"",
+        created_at:r[idx("created_at")]||"",
+      })).sort((a,b)=>String(b.invoice_date).localeCompare(String(a.invoice_date)));
+      setInvRows(mapped);
+    }catch(e){
+      setInvErr(e?.message||"Rechnungen konnten nicht geladen werden.");
+      setInvRows([]);
+    }
+    setInvLoading(false);
+  },[session?.user]);
+  const loadProcAudit=useCallback(async()=>{
+    if(!session?.user) return;
+    setProcAuditLoading(true);
+    setProcAuditErr("");
+    const res=await fetch("/api/graph/excel/read",{
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({worksheet:PURCHASING_AUDIT_WORKSHEET,range:"A1:H4000"}),
+    });
+    const data=await res.json();
+    if(!res.ok){
+      setProcAuditErr(data?.error||"Audit-Protokoll konnte nicht geladen werden.");
+      setProcAuditRows([]);
+    }else{
+      const rows=Array.isArray(data?.values)?data.values:[];
+      if(rows.length<=1){setProcAuditRows([]);setProcAuditLoading(false);return;}
+      const h=(rows[0]||[]).map(x=>String(x||"").trim().toLowerCase());
+      const idx=(k)=>h.indexOf(k);
+      const mapped=rows.slice(1).filter(r=>Array.isArray(r)&&r.some(v=>String(v||"").trim()!=="")).map((r,i)=>({
+        id:`audit-${i}`,
+        at:r[idx("at")]||"",
+        action:r[idx("action")]||"",
+        purchase_no:r[idx("purchase_no")]||"",
+        project_id:r[idx("project_id")]||"",
+        field:r[idx("field")]||"",
+        old_value:r[idx("old_value")]??"",
+        new_value:r[idx("new_value")]??"",
+        by:r[idx("by")]||"",
+      })).sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+      setProcAuditRows(mapped);
+    }
+    setProcAuditLoading(false);
+  },[session?.user]);
+  const exportProcurementData=useCallback(async()=>{
+    if(exportBusy) return;
+    setExportBusy(true);
+    try{
+      const purchasesRows=(procPurchases||[]).map(p=>[
+        p.purchase_no,p.project_id,p.project_name,p.supplier,p.description,p.amount,p.currency,p.purchased_at,p.where_bought,p.status,p.delivery_date,p.confirmed_by,p.notes,
+      ]);
+      const invoiceRows=(invRows||[]).map(r=>[
+        r.invoice_no,r.purchase_no,r.project_id,r.supplier,r.invoice_amount,r.currency,r.invoice_date,r.due_date,r.payment_status,r.deviation_amount,r.match_status,r.notes,r.created_at,
+      ]);
+      const auditRows=(procAuditRows||[]).map(a=>[
+        a.at,a.action,a.purchase_no,a.project_id,a.field,a.old_value,a.new_value,a.by,
+      ]);
+      const bundle=[
+        "=== Einkauf ===",
+        buildCsv(PROC_HEADERS,purchasesRows),
+        "",
+        "=== Rechnungen ===",
+        buildCsv(INVOICE_HEADERS,invoiceRows),
+        "",
+        "=== Audit ===",
+        buildCsv(PROC_AUDIT_HEADERS,auditRows),
+      ].join("\n");
+      downloadCsv(bundle,`einkauf-export-${todayIsoDate()}.csv`);
+      setProcMsg("Export erstellt.");
+    }catch(_e){
+      setProcErr("Export fehlgeschlagen.");
+    }finally{
+      setExportBusy(false);
+    }
+  },[exportBusy,procPurchases,invRows,procAuditRows]);
+  const createInvoice=useCallback(async()=>{
+    if(!session?.user||invBusy) return;
+    setInvBusy(true);
+    setInvErr("");
+    setInvMsg("");
+    try{
+      const res=await purchasingService.createInvoice(invForm,{
+        user:{role:s?.userRole,userPerms:s?.userPerms,demoPerms:s?.demoPerms},
+        actorId:s?.currentUser||session?.user?.email||"",
+      },{existingInvoices:invRows||[],existingOrders:procPurchases||[],headers:INVOICE_HEADERS});
+      setInvMsg(`${res?.invNo||"RE"} gespeichert (${res?.matchStatus||"ok"}).`);
+      setInvForm(prev=>({...prev,purchase_no:"",invoice_amount:0,due_date:"",payment_status:"offen",notes:""}));
+      await loadInvoices();
+    }catch(e){
+      setInvErr(e?.message||"Rechnung konnte nicht gespeichert werden.");
+    }
+    setInvBusy(false);
+  },[session?.user,invBusy,invForm,invRows,procPurchases,loadInvoices,s?.userRole,s?.userPerms,s?.demoPerms,s?.currentUser]);
+  const updatePurchaseStatus=useCallback(async(row,nextStatus)=>{
+    if(!row?.excel_row||!roleCanEdit(s)) return;
+    setProcBusy(true);
+    setProcErr("");
+    setProcMsg("");
+    try{
+      await purchasingService.updatePurchaseStatus({
+        purchase_no:row.purchase_no,
+        project_id:row.project_id,
+        excel_row:row.excel_row,
+        fromStatus:row.status||"",
+        toStatus:nextStatus,
+        confirmed_by:row.confirmed_by||"",
+      },{
+        user:{role:s?.userRole,userPerms:s?.userPerms,demoPerms:s?.demoPerms},
+        actorId:s?.currentUser||session?.user?.email||"",
+      });
+      setProcMsg(`Status ${row.purchase_no} → ${nextStatus}`);
+      await loadProcurement();
+    }catch(e){
+      setProcErr(e?.message||"Status konnte nicht aktualisiert werden.");
+    }
+    setProcBusy(false);
+  },[s,session?.user?.email,loadProcurement]);
+  const applyReceiptStatus=useCallback(async()=>{
+    if(!receiptPurchaseNo){setInvErr("Bitte Einkauf auswählen.");return;}
+    const row=(procPurchases||[]).find(p=>p.purchase_no===receiptPurchaseNo);
+    if(!row){setInvErr("Einkauf nicht gefunden.");return;}
+    await updatePurchaseStatus(row,receiptStatus);
+  },[receiptPurchaseNo,receiptStatus,procPurchases,updatePurchaseStatus]);
+  useEffect(()=>{
+    if(tab==="buy"&&session?.user) loadProcurement();
+  },[tab,session?.user,loadProcurement]);
+  useEffect(()=>{
+    if(tab==="buy"&&session?.user) loadRequisitions();
+  },[tab,session?.user,loadRequisitions]);
+  useEffect(()=>{
+    if(tab==="buy"&&session?.user) loadSuppliers();
+  },[tab,session?.user,loadSuppliers]);
+  useEffect(()=>{
+    if(tab==="buy"&&session?.user) loadInvoices();
+  },[tab,session?.user,loadInvoices]);
+  useEffect(()=>{
+    if(tab==="buy"&&session?.user) loadProcAudit();
+  },[tab,session?.user,loadProcAudit]);
   const add=(k,it)=>up(x=>{if(!Array.isArray(x[k]))x[k]=[];x[k].push({id:gid(),...it});});
   const rm=(k,id)=>up(x=>{if(Array.isArray(x[k]))x[k]=x[k].filter(v=>v.id!==id);});
   const upd=(k,id,ch)=>up(x=>{const i=(x[k]||[]).findIndex(v=>v.id===id);if(i>=0)Object.assign(x[k][i],ch);});
@@ -833,16 +1825,31 @@ export default function App(){
   const ai=useMemo(()=>s?genAI(s,proj,ar):[],[s,proj,ar]);
   const allR=useMemo(()=>[...ar,...(s?.risks||[])] ,[ar,s?.risks]);
   const projectPortfolio=useMemo(()=>{
-    if(!s) return {budget:0,proc:0,revenue:0,hours:0,active:0};
-    return (s.projects||[]).reduce((acc,pr)=>{
+    if(!s) return {budget:0,proc:0,revenue:0,hours:0,active:0,wiRev:0,wiProc:0,wiHours:0,wiEquiv:0};
+    const acc=(s.projects||[]).filter(p=>!p.wi||s.wiMode).reduce((a,pr)=>{
       const st=projectStats(pr,s);
-      acc.budget+=st.budget;
-      acc.proc+=st.procCost;
-      acc.revenue+=st.plannedRevenue;
-      acc.hours+=st.totalHours;
-      if(pr.status==="Aktiv") acc.active+=1;
-      return acc;
-    },{budget:0,proc:0,revenue:0,hours:0,active:0});
+      a.budget+=st.budget;
+      a.proc+=st.procCost;
+      a.revenue+=st.plannedRevenue;
+      a.hours+=st.totalHours;
+      if(pr.status==="Aktiv") a.active+=1;
+      return a;
+    },{budget:0,proc:0,revenue:0,hours:0,active:0,wiRev:0,wiProc:0,wiHours:0,wiEquiv:0});
+    if(s.wiMode){
+      const bb=mergeWiProjectBlend(s.wiProjectBlend);
+      const mr=Math.max(0,Number(bb.monthlyRevExtra)||0);
+      const mp=Math.max(0,Number(bb.monthlyProcExtra)||0);
+      const mh=Math.max(0,Number(bb.monthlyHoursExtra)||0);
+      acc.wiRev=wiBlendWeightedMonthlySum(s,mr);
+      acc.wiProc=wiBlendWeightedMonthlySum(s,mp);
+      acc.wiHours=wiBlendWeightedMonthlySum(s,mh);
+      acc.wiEquiv=Math.max(0,Number(bb.equivActiveExtra)||0);
+      acc.revenue+=acc.wiRev;
+      acc.proc+=acc.wiProc;
+      acc.hours+=acc.wiHours;
+      acc.active+=acc.wiEquiv;
+    }
+    return acc;
   },[s]);
   const sortedProjects=useMemo(()=>{
     if(!s?.projects?.length) return [];
@@ -853,12 +1860,40 @@ export default function App(){
       return (a.name||"").localeCompare(b.name||"","de",{sensitivity:"base"});
     });
   },[s]);
+  const groupedProjects=useMemo(()=>{
+    const order=PROJECT_CATEGORIES;
+    const map={};
+    sortedProjects.forEach(pr=>{const key=pr.category||"Unkategorisiert";(map[key]=map[key]||[]).push(pr);});
+    const keys=Object.keys(map).sort((a,b)=>{
+      const ia=order.indexOf(a), ib=order.indexOf(b);
+      if(ia===-1&&ib===-1) return a.localeCompare(b,"de");
+      if(ia===-1) return 1;
+      if(ib===-1) return -1;
+      return ia-ib;
+    });
+    return keys.map(k=>({category:k,projects:map[k]}));
+  },[sortedProjects]);
   const projOverview=useMemo(()=>s?projectPortfolioInsights(s):null,[s]);
   const hiringSignals=useMemo(()=>s?capacitySignals(s):{immediate:[],soon:[],ok:[]},[s]);
   const portfolioHotspots=useMemo(()=>s?portfolioConflicts(s):{owners:[],vendors:[],stations:[]},[s]);
   const ew=useMemo(()=>s?earlyWarningEngine(s,proj):[],[s,proj]);
   const weeklyCashData=useMemo(()=>weeklyCashSeries(s,proj),[s,proj]);
   const kpiRows=useMemo(()=>derivedKpis(s,proj,projOverview,ar),[s,proj,projOverview,ar]);
+  const buyKpis=useMemo(()=>{
+    const purchases=procPurchases||[];
+    const invoices=invRows||[];
+    const totalBooked=purchases.reduce((a,p)=>a+(Number(p.amount)||0),0);
+    const totalInvoiced=invoices.reduce((a,r)=>a+(Number(r.invoice_amount)||0),0);
+    const overdueDeliveries=purchases.filter(p=>{
+      const st=(p.status||"offen").toLowerCase();
+      if(["erhalten","abgeholt","storniert"].includes(st)) return false;
+      if(!p.delivery_date) return false;
+      return String(p.delivery_date)<todayIsoDate();
+    }).length;
+    const invoiceDeviationCount=invoices.filter(r=>Math.abs(Number(r.deviation_amount)||0)>0.01).length;
+    const openInvoices=invoices.filter(r=>(r.payment_status||"offen").toLowerCase()!=="bezahlt").length;
+    return {totalBooked,totalInvoiced,overdueDeliveries,invoiceDeviationCount,openInvoices};
+  },[procPurchases,invRows]);
   const capPeopleSummary=useMemo(()=>{
     if(!s) return null;
     const team=s.team||[];
@@ -868,7 +1903,112 @@ export default function App(){
     return {headcount:team.length,fte,monthly,hiresOn};
   },[s]);
 
-  if(loading||!s) return <div style={{padding:20,color:C.t2}}>Lade...</div>;
+  if(!hardLoadFallback&&(authLoading||(profileLoading&&authMode!=="recovery"&&!isRecoveryFlow))) return <div style={{padding:20}}><LoadingState label="Prüfe Anmeldung und Rechte..." /></div>;
+  if(authMode==="recovery"||isRecoveryFlow||!session?.user){
+    return <div className="lp-app-shell" style={{display:"grid",placeItems:"center",minHeight:"100vh",padding:"22px"}}>
+      <div
+        className="lp-card"
+        style={{
+          width:"100%",
+          maxWidth:980,
+          padding:0,
+          borderRadius:18,
+          overflow:"hidden",
+          border:`1px solid ${C.b}`,
+          boxShadow:"0 26px 70px rgba(0,0,0,.32)",
+          display:"grid",
+          gridTemplateColumns:"1.1fr 1fr",
+          background:"linear-gradient(145deg, rgba(6,24,34,.96), rgba(0,18,24,.96))",
+        }}
+      >
+        <div style={{padding:"30px 26px 24px",borderRight:"1px solid rgba(138,208,232,.22)",display:"flex",flexDirection:"column",justifyContent:"space-between",gap:18,background:"rgba(3,18,26,.72)"}}>
+          <div>
+            <div style={{display:"inline-flex",padding:"4px 9px",borderRadius:999,fontSize:10,letterSpacing:".08em",textTransform:"uppercase",border:"1px solid rgba(173,223,245,.42)",color:"#D6F2FF",fontWeight:700,marginBottom:14,background:"rgba(10,63,88,.25)"}}>Cellios</div>
+            <h1 style={{margin:0,fontSize:29,lineHeight:1.08,letterSpacing:"-.02em",fontWeight:700,color:"#FFFFFF"}}>Launchpad</h1>
+            <p style={{margin:"14px 0 0",fontSize:14,color:"#E8F7FF",lineHeight:1.6,maxWidth:430}}>
+              Zentrale Arbeitsoberfläche für Planung, Projekte und Teamsteuerung. Klar, schnell und auf euren Alltag ausgerichtet.
+            </p>
+          </div>
+        </div>
+        <div style={{padding:"26px 24px 22px",display:"grid",alignContent:"center",background:"rgba(8,24,32,.82)"}}>
+        <div style={{display:"flex",justifyContent:"center",marginBottom:12}}>
+          <img
+            src="/Cellios_Logo_Schrift_weiß.png"
+            alt="Cellios"
+            style={{height:36,width:"auto",objectFit:"contain"}}
+            onError={e=>{e.currentTarget.style.display="none";}}
+          />
+        </div>
+        <div style={{fontSize:11,color:"#BFE6F7",textTransform:"uppercase",letterSpacing:".1em",marginBottom:4,fontWeight:700}}>Secure Login</div>
+        <div style={{fontSize:24,fontWeight:680,marginBottom:6,lineHeight:1.15,color:"#FFFFFF"}}>{authMode==="recovery"?"Passwort neu setzen":"Anmelden"}</div>
+        <div style={{fontSize:12,color:"#D7EEF8",marginBottom:14,lineHeight:1.45}}>
+          {authMode==="forgot"?"Wir senden dir einen sicheren Link zum Zuruecksetzen deines Passworts."
+            :authMode==="recovery"?"Vergib jetzt ein neues Passwort fuer deinen Account."
+            :"Melde dich mit deinem Account an, um auf das Dashboard und die Admin-Bereiche zuzugreifen."}
+        </div>
+        <div style={{display:"grid",gap:10}}>
+          <input type="email" value={authEmail} onChange={e=>setAuthEmail(e.target.value)} placeholder="E-Mail" autoComplete="email" style={{padding:"10px 12px",fontSize:13,borderRadius:10,border:"1px solid rgba(173,223,245,.45)",background:"rgba(255,255,255,.06)",color:"#FFFFFF"}}/>
+          {authMode!=="forgot"&&<input type="password" value={authPassword} onChange={e=>setAuthPassword(e.target.value)} placeholder={authMode==="recovery"?"Neues Passwort":"Passwort"} autoComplete={authMode==="login"?"current-password":"new-password"} style={{padding:"10px 12px",fontSize:13,borderRadius:10,border:"1px solid rgba(173,223,245,.45)",background:"rgba(255,255,255,.06)",color:"#FFFFFF"}}/>}
+          {(authMode==="signup"||authMode==="recovery")&&<input type="password" value={authPassword2} onChange={e=>setAuthPassword2(e.target.value)} placeholder="Passwort wiederholen" autoComplete="new-password" style={{padding:"10px 12px",fontSize:13,borderRadius:10,border:"1px solid rgba(173,223,245,.45)",background:"rgba(255,255,255,.06)",color:"#FFFFFF"}}/>}
+          <div style={{display:"flex",gap:8,marginTop:2}}>
+            <Btn color="primary" onClick={async()=>{
+              if(authBusy) return;
+              setAuthErr("");setAuthInfo("");
+              const email=authEmail.trim();
+              if(!email){setAuthErr("Bitte E-Mail ausfuellen.");return;}
+              if(authMode!=="forgot"&&!authPassword){setAuthErr("Bitte Passwort ausfuellen.");return;}
+              if((authMode==="signup"||authMode==="recovery")&&authPassword!==authPassword2){setAuthErr("Passwoerter stimmen nicht ueberein.");return;}
+              setAuthBusy(true);
+              try{
+                if(authMode==="signup"){
+                  const {error}=await supabase.auth.signUp({email,password:authPassword});
+                  if(error) throw error;
+                  setAuthInfo("Konto angelegt. Bitte E-Mail bestaetigen und danach einloggen.");
+                }else if(authMode==="forgot"){
+                  const {error}=await supabase.auth.resetPasswordForEmail(email,{redirectTo:window.location.origin});
+                  if(error) throw error;
+                  setAuthInfo("Reset-Link versendet. Bitte E-Mail pruefen.");
+                }else if(authMode==="recovery"){
+                  const {error}=await supabase.auth.updateUser({password:authPassword});
+                  if(error) throw error;
+                  setAuthInfo("Passwort aktualisiert. Du kannst dich jetzt einloggen.");
+                  setIsRecoveryFlow(false);
+                  setAuthMode("login");
+                  setAuthPassword("");
+                  setAuthPassword2("");
+                }else{
+                  const {error}=await supabase.auth.signInWithPassword({email,password:authPassword});
+                  if(error) throw error;
+                }
+              }catch(e){setAuthErr(e?.message||"Anmeldung fehlgeschlagen.");}
+              setAuthBusy(false);
+            }} style={{flex:1,padding:"8px 12px",fontSize:12,fontWeight:700}}>{authBusy?"Bitte warten...":authMode==="signup"?"Registrieren":authMode==="forgot"?"Reset-Link senden":authMode==="recovery"?"Passwort speichern":"Einloggen"}</Btn>
+            <Btn onClick={()=>{
+              setAuthMode(m=>m==="login"?"signup":"login");
+              setAuthErr("");setAuthInfo("");setAuthPassword("");setAuthPassword2("");
+            }} style={{padding:"8px 10px",fontSize:11}}>
+              {authMode==="login"?"Neues Konto":"Ich habe schon ein Konto"}
+            </Btn>
+          </div>
+          {authMode==="login"&&<button type="button" onClick={()=>{setAuthMode("forgot");setAuthErr("");setAuthInfo("");setAuthPassword("");setAuthPassword2("");}} style={{border:0,background:"transparent",padding:0,textAlign:"left",fontSize:12,color:"#7FD9FF",cursor:"pointer",fontWeight:600}}>Passwort vergessen?</button>}
+          {authMode==="forgot"&&<button type="button" onClick={()=>{setAuthMode("login");setAuthErr("");setAuthInfo("");}} style={{border:0,background:"transparent",padding:0,textAlign:"left",fontSize:12,color:"#7FD9FF",cursor:"pointer",fontWeight:600}}>Zurück zum Login</button>}
+          {authMode==="forgot"&&<div style={{fontSize:11,color:authErr?"#FFD9CD":"#DDF4FF",background:authErr?"linear-gradient(180deg, rgba(74,31,20,.92), rgba(49,22,15,.92))":"linear-gradient(180deg, rgba(12,56,74,.78), rgba(8,37,49,.78))",border:authErr?"1px solid rgba(255,138,98,.55)":"1px solid rgba(138,208,232,.38)",padding:"10px 11px",borderRadius:10,display:"grid",gap:5,boxShadow:"inset 0 1px 0 rgba(255,255,255,.04)"}}>
+            <div style={{fontSize:11,fontWeight:700,display:"flex",alignItems:"center",gap:6}}>
+              <span aria-hidden>{authErr?"⚠":"ℹ"}</span>
+              <span>{authErr?"Fehler beim Zurücksetzen":"Hinweis zum Zurücksetzen"}</span>
+            </div>
+            <div style={{lineHeight:1.45,color:authErr?"#FFE8DF":"#E7F6FF"}}>
+              {authErr||"Wenn keine E-Mail ankommt: Spam-Ordner prüfen, 1-2 Minuten warten und die Adresse erneut eingeben."}
+            </div>
+          </div>}
+          {authInfo&&<div style={{fontSize:12,color:"#E8FCFF",background:"linear-gradient(180deg, rgba(12,56,74,.82), rgba(8,37,49,.82))",border:"1px solid rgba(138,208,232,.42)",padding:"9px 11px",borderRadius:10,lineHeight:1.45,fontWeight:500,boxShadow:"inset 0 1px 0 rgba(255,255,255,.04)"}}>{authInfo}</div>}
+          {authErr&&authMode!=="forgot"&&<div style={{fontSize:12,color:"#FFF1EB",background:"linear-gradient(180deg, rgba(74,31,20,.92), rgba(49,22,15,.92))",border:"1px solid rgba(255,138,98,.58)",padding:"9px 11px",borderRadius:10,lineHeight:1.45,fontWeight:600,boxShadow:"inset 0 1px 0 rgba(255,255,255,.04)"}}>{authErr}</div>}
+        </div>
+        </div>
+      </div>
+    </div>;
+  }
+  if(!hardLoadFallback&&(loading||!s)) return <div style={{padding:20,color:C.t2}}>Lade...</div>;
 
   const nb=proj.months[0]?(proj.months[0].total-proj.months[0].totalIn+proj.months[0].fi):0;
   const rs=proj.rw>18?"ok":proj.rw>10?"warn":"danger";
@@ -881,32 +2021,29 @@ export default function App(){
   return (
     <div className="lp-app-shell">
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap');
         :root{
-          --lp-bg:#FAFAF8;--lp-card:#FFFFFF;--lp-border:#E8E6E1;
-          --lp-text:#1A1A18;--lp-text2:#6B6B66;--lp-text3:#A3A39E;
-          --lp-accent:#2563EB;--lp-green:#16A34A;--lp-amber:#D97706;--lp-red:#DC2626;
+          --lp-bg:#0B141A;--lp-card:#12232E;--lp-border:#1F3A4A;
+          --lp-text:#F1FBFD;--lp-text2:#A6C0CC;--lp-text3:#7FA2B2;
+          --lp-accent:#1A73E8;--lp-green:#05C4E7;--lp-amber:#FFC940;--lp-red:#F25C19;
         }
-        @media (prefers-color-scheme: dark){
-          :root{
-            --lp-bg:#10100F;--lp-card:#1E1E1C;--lp-border:#3A3A36;
-            --lp-text:#F6F6F2;--lp-text2:#C7C7C1;--lp-text3:#A3A39C;
-            --lp-accent:#3B82F6;--lp-green:#22C55E;--lp-amber:#F59E0B;--lp-red:#EF4444;
-          }
-          .lp-member-row{background:#222320;border-color:#3a3d38}
-          .lp-stat-chip{background:#262825;border-color:#3a3d38;color:#d2d3cd}
-          .lp-dept-header{background:#252724;border-color:#40443f;color:#f1f2ed}
-          .lp-dept-members{border-left-color:#4a4f48;background:linear-gradient(180deg,rgba(120,126,116,0.18),rgba(120,126,116,0.05))}
-        }
-        .lp-app-shell{font-family:'DM Sans',sans-serif;color:var(--lp-text);background:var(--lp-bg);min-height:100vh;padding:10px 14px;font-weight:400}
-        .lp-app{max-width:1200px;margin:0 auto;font-size:12px;display:grid;gap:10px}
-        .lp-top-shell{border:1px solid color-mix(in srgb, var(--lp-border) 88%, #fff);background:color-mix(in srgb, var(--lp-card) 96%, var(--lp-bg));border-radius:12px;padding:10px}
+        .lp-member-row{background:#132733;border-color:#274A5D}
+        .lp-stat-chip{background:#152B39;border-color:#23495D;color:#cde5ef}
+        .lp-dept-header{background:#163241;border-color:#2a586d;color:#ecf9ff}
+        .lp-dept-members{border-left-color:#2d5a6f;background:linear-gradient(180deg,rgba(26,115,232,0.16),rgba(138,208,232,0.04))}
+        .lp-app-shell{font-family:'Outfit',sans-serif;color:var(--lp-text);background:radial-gradient(circle at 10% -10%, #123243 0%, var(--lp-bg) 35%),var(--lp-bg);min-height:100vh;padding:10px 14px;font-weight:400}
+        .lp-app{max-width:1280px;margin:0 auto;font-size:12px;display:grid;gap:10px}
+        .lp-top-shell{position:sticky;top:10px;z-index:40;border:1px solid color-mix(in srgb, var(--lp-border) 84%, #8AD0E8 16%);background:color-mix(in srgb, var(--lp-card) 95%, #002329 5%);border-radius:16px;padding:12px;backdrop-filter:blur(8px);box-shadow:0 10px 24px rgba(0,0,0,.16)}
         .lp-header-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
         .lp-tab-shell{border-top:1px solid color-mix(in srgb, var(--lp-border) 70%, transparent);padding-top:8px}
-        .lp-main-content{display:grid;gap:8px}
-        .lp-tabbar{display:flex;gap:4px;overflow-x:auto;padding:4px;background:var(--lp-card);border:1px solid var(--lp-border);border-radius:10px}
-        .lp-tab{font-size:10px;padding:6px 10px;border-radius:7px;border:0;background:transparent;color:var(--lp-text2);font-weight:500;cursor:pointer;white-space:nowrap}
-        .lp-tab.active{background:var(--lp-accent);color:#fff}
+        .lp-main-content{display:grid;gap:12px}
+        .lp-tabbar{display:flex;gap:6px;overflow-x:auto;padding:6px;background:color-mix(in srgb, var(--lp-card) 88%, #002329);border:1px solid color-mix(in srgb, var(--lp-border) 88%, #8AD0E8 12%);border-radius:12px}
+        .lp-tab{font-size:11px;padding:7px 12px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--lp-text2);font-weight:600;cursor:pointer;white-space:nowrap;letter-spacing:.01em;line-height:1.2}
+        .lp-tab.active{background:color-mix(in srgb, var(--lp-card) 76%, #05C4E7 24%);color:#E8FAFF;border-color:color-mix(in srgb, #8AD0E8 44%, var(--lp-border));box-shadow:0 0 0 1px rgba(138,208,232,.22) inset, 0 4px 10px rgba(5,196,231,.14)}
+        .lp-tab:focus-visible,.lp-btn:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{
+          outline:2px solid var(--lp-accent);
+          outline-offset:2px;
+        }
         .lp-card{background:var(--lp-card);border:1px solid var(--lp-border);border-radius:12px;padding:10px 12px;margin-bottom:8px;box-shadow:0 1px 3px rgba(0,0,0,0.04);transition:box-shadow .2s ease,transform .2s ease}
         .lp-card:hover{box-shadow:0 6px 18px rgba(0,0,0,0.08);transform:translateY(-1px)}
         .lp-card.wi{border-color:var(--lp-accent);background:color-mix(in srgb, var(--lp-accent) 4%, var(--lp-card))}
@@ -940,13 +2077,21 @@ export default function App(){
         .lp-section{border:1px solid color-mix(in srgb, var(--lp-border) 88%, #fff);background:linear-gradient(180deg,color-mix(in srgb, var(--lp-card) 98%, var(--lp-bg)),color-mix(in srgb, var(--lp-card) 93%, var(--lp-bg)));border-radius:12px;padding:10px;margin-bottom:8px;box-shadow:0 1px 2px rgba(0,0,0,.03)}
         .lp-ms-rail{position:relative;height:28px;border:1px solid color-mix(in srgb, var(--lp-border) 80%, #fff);background:color-mix(in srgb, var(--lp-card) 90%, var(--lp-bg));border-radius:8px;margin:4px 0 8px}
         .lp-ms-item{position:absolute;top:4px;transform:translateX(-50%);font-size:9px;font-weight:600;padding:2px 6px;border-radius:999px;background:#E8F0FF;color:var(--lp-accent);border:1px solid #CFE0FF;white-space:nowrap;max-width:150px;overflow:hidden;text-overflow:ellipsis}
-        .lp-tab-view{display:grid;gap:8px}
-        .lp-surface{border:1px solid color-mix(in srgb, var(--lp-border) 85%, #fff);background:color-mix(in srgb, var(--lp-card) 94%, var(--lp-bg));border-radius:10px;padding:8px}
+        .lp-tab-view{display:grid;gap:12px}
+        .lp-surface{border:1px solid color-mix(in srgb, var(--lp-border) 88%, #fff);background:color-mix(in srgb, var(--lp-card) 95%, var(--lp-bg));border-radius:12px;padding:12px;box-shadow:0 2px 8px rgba(0,0,0,.1)}
         .lp-kpi-grid{display:grid;gap:8px;width:100%}
         .lp-kpi-grid--dash{grid-template-columns:repeat(4,minmax(0,1fr))}
         .lp-kpi-grid--tab{grid-template-columns:repeat(3,minmax(0,1fr))}
         @media (max-width:900px){
+          .lp-grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
+          .lp-edit-grid{grid-template-columns:1fr}
           .lp-kpi-grid--dash,.lp-kpi-grid--tab{grid-template-columns:repeat(2,minmax(0,1fr))}
+        }
+        @media (max-width:680px){
+          .lp-grid-4{grid-template-columns:1fr}
+          .lp-tabbar{padding:5px;gap:5px}
+          .lp-tab{padding:6px 10px}
+          .lp-top-shell{padding:10px}
         }
         .lp-kpi-cat{font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--lp-text3);margin:12px 0 6px}
         .lp-kpi-cat:first-child{margin-top:0}
@@ -1046,6 +2191,46 @@ export default function App(){
         .lp-cap-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:8px}
         .lp-cap-card{padding:8px;border:1px solid color-mix(in srgb, var(--lp-border) 86%, #fff);border-radius:10px;background:color-mix(in srgb, var(--lp-card) 96%, var(--lp-bg));margin-bottom:6px}
         .lp-heat-strip{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:2px;margin-top:4px}
+        .lp-tab-view.lp-proj{display:grid;gap:12px}
+        .lp-proj-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:4px;padding-bottom:8px;border-bottom:1px solid color-mix(in srgb, var(--lp-border) 72%, transparent)}
+        .lp-proj-title{display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+        .lp-proj-title-name{font-weight:650;font-size:15px;letter-spacing:-0.02em;line-height:1.2;color:var(--lp-text)}
+        .lp-proj-actions{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+        .lp-proj-toggle{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:7px;border:1px solid color-mix(in srgb, var(--lp-border) 82%, #fff);background:color-mix(in srgb, var(--lp-card) 97%, var(--lp-bg));font-size:9px;font-weight:600;color:var(--lp-text2)}
+        .lp-proj-meta{font-size:10px;color:var(--lp-text2);margin:0 0 10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:7px 10px;border-radius:9px;border:1px solid color-mix(in srgb, var(--lp-border) 78%, #fff);background:color-mix(in srgb, var(--lp-bg) 38%, var(--lp-card))}
+        .lp-proj-sectitle{font-size:9px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--lp-text3)}
+        .lp-proj-section-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px;padding-bottom:8px;border-bottom:2px solid color-mix(in srgb, var(--lp-accent) 26%, var(--lp-border))}
+        .lp-proj-section-head-main{display:flex;flex-direction:column;gap:3px;min-width:0}
+        .lp-proj-section-lead{font-size:11px;font-weight:650;color:var(--lp-text);line-height:1.25;letter-spacing:-0.01em}
+        .lp-proj-section-help{font-size:9px;color:var(--lp-text3);line-height:1.35;text-align:right;max-width:280px}
+        .lp-proj-group{margin:4px 0 14px}
+        .lp-proj-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid color-mix(in srgb, var(--lp-border) 80%, #fff);border-radius:10px;background:linear-gradient(180deg,color-mix(in srgb, var(--lp-card) 100%, var(--lp-bg)),color-mix(in srgb, var(--lp-card) 93%, var(--lp-bg)));margin-bottom:8px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+        .lp-proj-group-title{font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--lp-text3)}
+        .lp-proj-group-count{font-size:10px;color:var(--lp-text2);font-weight:650}
+        .lp-proj-view-stack{display:grid;gap:12px;margin-top:2px}
+        .lp-proj-view-card{border:1px solid color-mix(in srgb, var(--lp-border) 84%, #fff);border-radius:11px;background:linear-gradient(165deg,color-mix(in srgb, var(--lp-card) 100%, var(--lp-bg)),color-mix(in srgb, var(--lp-card) 94%, var(--lp-bg)));box-shadow:0 1px 3px rgba(0,0,0,.04);overflow:hidden}
+        .lp-proj-view-card-h{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:9px 11px 8px;border-bottom:1px solid color-mix(in srgb, var(--lp-border) 70%, transparent);background:color-mix(in srgb, var(--lp-card) 88%, var(--lp-bg))}
+        .lp-proj-view-card-t{font-size:12px;font-weight:700;letter-spacing:-0.015em;color:var(--lp-text);line-height:1.2}
+        .lp-proj-view-card-s{font-size:9px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--lp-text3)}
+        .lp-proj-view-card-b{padding:10px 12px 12px}
+        .lp-proj-view-row{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:7px 0;border-bottom:1px solid color-mix(in srgb, var(--lp-border) 55%, transparent);font-size:11px;line-height:1.35}
+        .lp-proj-view-row:last-child{border-bottom:0;padding-bottom:0}
+        .lp-proj-view-row__pri{font-weight:600;color:var(--lp-text)}
+        .lp-proj-view-row__meta{font-size:10px;color:var(--lp-text3);text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:58%}
+        .lp-proj-micro{font-size:9px;color:var(--lp-text3);line-height:1.4;margin-top:6px}
+        .lp-proj-panel-hint{font-size:10px;font-weight:650;color:var(--lp-text2);margin:0 0 8px;letter-spacing:-0.01em}
+        .lp-proj-card-foot{margin-top:12px;padding-top:10px;border-top:1px solid color-mix(in srgb, var(--lp-border) 65%, transparent);display:grid;gap:7px}
+        .lp-proj-card-foot-line{font-size:10px;line-height:1.45;color:var(--lp-text2)}
+        .lp-proj-card-foot-line--muted{font-size:9px;color:var(--lp-text3)}
+        .lp-proj-edit-top{border:1px solid color-mix(in srgb, var(--lp-border) 82%, #fff);border-radius:12px;overflow:hidden;background:linear-gradient(180deg,color-mix(in srgb, var(--lp-card) 100%, var(--lp-bg)),color-mix(in srgb, var(--lp-card) 94%, var(--lp-bg)));box-shadow:0 1px 3px rgba(0,0,0,.04)}
+        .lp-proj-edit-top-bar{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid color-mix(in srgb, var(--lp-border) 72%, transparent)}
+        .lp-proj-edit-kicker{font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--lp-text3);margin-bottom:3px}
+        .lp-proj-edit-lead{font-size:12px;font-weight:700;color:var(--lp-text);letter-spacing:-0.02em;line-height:1.25}
+        .lp-proj-edit-sub{font-size:10px;color:var(--lp-text2);line-height:1.35;margin-top:4px;max-width:520px}
+        .lp-proj-edit-tabs{padding:8px 10px;background:color-mix(in srgb, var(--lp-bg) 45%, var(--lp-card))}
+        .lp-modal-stack.lp-proj-modal-stack{display:grid;gap:14px}
+        .lp-modal .lp-modal-block.lp-proj-edit-section{border-left:3px solid color-mix(in srgb, var(--lp-accent) 32%, var(--lp-border));padding-left:12px;border-radius:0 12px 12px 0}
+        .lp-modal .lp-modal-block.lp-proj-edit-section .lp-modal-title{font-size:10px;letter-spacing:.1em;color:var(--lp-text3)}
         .lp-week-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin-top:6px}
         .lp-day-cell{border:1px solid color-mix(in srgb, var(--lp-border) 85%, #fff);border-radius:8px;padding:6px 4px;text-align:center;cursor:pointer;background:color-mix(in srgb, var(--lp-card) 96%, var(--lp-bg))}
         .lp-day-cell .d{font-size:9px;color:var(--lp-text3)}
@@ -1057,10 +2242,30 @@ export default function App(){
       <div className="lp-top-shell">
       {/* Header */}
       <div className="lp-header-row">
-        <div style={{display:"flex",alignItems:"baseline",gap:6}}><span style={{fontSize:18,fontWeight:500}}>Launchpad</span><span style={{fontSize:11,color:C.t3}}>{s.name}</span></div>
+        <div style={{display:"flex",alignItems:"center",gap:10,minWidth:0}}>
+          <img
+            src="/Cellios_Logo_Schrift_weiß.png"
+            alt="Cellios"
+            style={{height:34,width:"auto",objectFit:"contain"}}
+            onError={e=>{
+              if(e.currentTarget.src.includes("Schrift_weiß")){
+                e.currentTarget.src="/Cellios_Logo_schwarz_Schrift_Logo_Horizontal (1).png";
+                return;
+              }
+              e.currentTarget.style.display="none";
+            }}
+          />
+          <div style={{display:"grid",lineHeight:1.1}}>
+            <span style={{fontSize:16,fontWeight:600,letterSpacing:".02em"}}>Cellios Launchpad</span>
+            <span style={{fontSize:10,color:C.t3,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{s.name}</span>
+          </div>
+        </div>
         <div style={{display:"flex",gap:4,alignItems:"center"}}>
-          <Btn color={s.wiMode?"wi":undefined} onClick={()=>up(x=>{x.wiMode=!x.wiMode;})}>{s.wiMode?"✦ Was-wäre-wenn AN":"Was-wäre-wenn"}</Btn>
+          <span style={{fontSize:10,color:C.t3,maxWidth:220,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{session?.user?.email||"angemeldet"}</span>
+          <Badge color={s.userRole===ROLE_LEITUNG?"blue":"teal"}>{s.userRole||ROLE_MITARBEITEND}</Badge>
+          {roleCanWi(s)&&<Btn color={s.wiMode?"wi":undefined} onClick={()=>up(x=>{x.wiMode=!x.wiMode;})}>{s.wiMode?"✦ Was-wäre-wenn AN":"Was-wäre-wenn"}</Btn>}
           <Btn small onClick={()=>{const n=window.prompt("Speicherstand-Name:");if(n)saveSt(n);}}>Speichern</Btn>
+          <Btn small onClick={async()=>{await supabase.auth.signOut();}}>Logout</Btn>
         </div>
       </div>
       {s.wiMode&&<div style={{background:"rgba(55,138,221,0.08)",borderRadius:8,padding:"6px 10px",fontSize:10,color:C.bl8,marginBottom:8}}>Was-wäre-wenn Modus aktiv — Planungs-Elemente (blau markiert) werden in Berechnungen einbezogen. Deaktiviere den Modus um nur bestätigte Daten zu sehen.</div>}
@@ -1068,91 +2273,84 @@ export default function App(){
       {/* Tabs */}
       <div className="lp-tab-shell">
       <div className="lp-tabbar">
-        {TABS.map(t=> <button key={t.id} type="button" onClick={()=>setTab(t.id)} className={`lp-tab${tab===t.id?" active":""}`}>{t.l}</button>)}
+        {TABS.filter(t=>roleTabVisible(s,t.id)).map(t=> <button key={t.id} type="button" onClick={()=>setTab(t.id)} className={`lp-tab${tab===t.id?" active":""}`}>{t.l}</button>)}
       </div>
       </div>
       </div>
       <div className="lp-main-content">
-      {(tab==="survey"||tab==="onedrive")&&<div className="lp-soon">
-        <Badge color="blue">Coming Soon</Badge>
-        <div style={{fontSize:18,fontWeight:600}}>{tab==="survey"?"Umfragen":"OneDrive"} Integration</div>
-        <div style={{fontSize:12,color:C.t2,maxWidth:480}}>Dieser Bereich wird als naechstes ausgebaut. Bald findest du hier eine voll integrierte, produktionsreife Ansicht im gleichen Dashboard-Stil.</div>
-      </div>}
+      {(tab==="survey"||tab==="onedrive")&&<ModulePage title={tab==="survey"?"Umfragen":"OneDrive"} subtitle="Integration in Vorbereitung.">
+        <EmptyState
+          title={`${tab==="survey"?"Umfragen":"OneDrive"} Integration folgt`}
+          description="Dieser Bereich wird als nächstes ausgebaut. Bald findest du hier eine voll integrierte, produktionsreife Ansicht im gleichen Dashboard-Stil."
+        />
+      </ModulePage>}
+
+      {tab==="buy"&&<PurchasingPage
+        SH={SH} Btn={Btn} Card={Card} Num={Num} IR={IR} Sel={Sel} Badge={Badge}
+        C={C} s={s} roleCanEdit={roleCanEdit} ROLE_LEITUNG={ROLE_LEITUNG} fE={fE} todayIsoDate={todayIsoDate}
+        BUY_TABS={BUY_TABS} BUY_STATUS_OPTIONS={BUY_STATUS_OPTIONS} REQ_STATUS_OPTIONS={REQ_STATUS_OPTIONS} PURCHASE_PAYMENT_STATUS_OPTIONS={PURCHASE_PAYMENT_STATUS_OPTIONS}
+        buySubTab={buySubTab} setBuySubTab={setBuySubTab} loadProcurement={loadProcurement} exportProcurementData={exportProcurementData} exportBusy={exportBusy}
+        procErr={procErr} procMsg={procMsg} reqErr={reqErr} reqMsg={reqMsg} supplierErr={supplierErr} supplierMsg={supplierMsg} invErr={invErr} invMsg={invMsg} procAuditErr={procAuditErr}
+        procLoading={procLoading} reqLoading={reqLoading} supplierLoading={supplierLoading} invLoading={invLoading} procAuditLoading={procAuditLoading}
+        procPurchases={procPurchases} procAuditRows={procAuditRows}
+        procForm={procForm} setProcForm={setProcForm} procBusy={procBusy} createPurchase={createPurchase} procSearch={procSearch} setProcSearch={setProcSearch} procStatusFilter={procStatusFilter} setProcStatusFilter={setProcStatusFilter} updatePurchaseStatus={updatePurchaseStatus}
+        reqForm={reqForm} setReqForm={setReqForm} reqBusy={reqBusy} createRequisition={createRequisition} reqSearch={reqSearch} setReqSearch={setReqSearch} reqStatusFilter={reqStatusFilter} setReqStatusFilter={setReqStatusFilter} reqRows={reqRows} updateReqStatus={updateReqStatus} createPurchaseFromReq={createPurchaseFromReq}
+        supplierForm={supplierForm} setSupplierForm={setSupplierForm} supplierBusy={supplierBusy} createSupplier={createSupplier} supplierSearch={supplierSearch} setSupplierSearch={setSupplierSearch} supplierRows={supplierRows} setSupplierRows={setSupplierRows}
+        receiptPurchaseNo={receiptPurchaseNo} setReceiptPurchaseNo={setReceiptPurchaseNo} receiptStatus={receiptStatus} setReceiptStatus={setReceiptStatus} applyReceiptStatus={applyReceiptStatus}
+        invForm={invForm} setInvForm={setInvForm} invBusy={invBusy} createInvoice={createInvoice} invRows={invRows}
+      />}
 
 
       {/* ══ DASHBOARD ══ */}
-      {tab==="dash"&&<div className="lp-tab-view">
-        <Card>
-          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10,flexWrap:"wrap"}}>
-            <div>
-              <div style={{fontSize:13,fontWeight:600,marginBottom:3}}>Executive Dashboard</div>
-              <div style={{fontSize:11,color:C.t2}}>Zentraler Überblick über Liquidität, Runway, Portfolio-Leistung und Frühwarnsignale in Echtzeit.</div>
-            </div>
-            <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
-              <Badge color="blue">Live-Status</Badge>
-              <Badge color="teal">{s.name}</Badge>
-            </div>
-          </div>
-        </Card>
-        {ew.length>0&&<Card>
-          <SH>Frühwarnsystem (laufend)</SH>
-          {ew.slice(0,6).map(w=><div key={w.id} style={{display:"flex",justifyContent:"space-between",gap:8,padding:"4px 0",borderBottom:`0.5px solid ${C.b}`,fontSize:10}}>
-            <div style={{display:"flex",gap:6,alignItems:"center",minWidth:0}}>
-              <Badge color={w.sev==="high"?"red":w.sev==="med"?"amber":"blue"}>{w.sev==="high"?"High":w.sev==="med"?"Med":"Info"}</Badge>
-              <span style={{fontWeight:600}}>{w.title}</span>
-            </div>
-            <span style={{color:C.t2,textAlign:"right"}}>{w.detail}</span>
-          </div>)}
-        </Card>}
-        <div className="lp-surface">
-        <SH>Finanz-Kernwerte</SH>
-        <div style={{display:"grid",gridTemplateColumns:"repeat(5,minmax(0,1fr))",gap:6}}>
-          <Num label="Cash" value={fE(s.cash)} sub={`Burn ${fE(nb)}/Mo.`} status={nb>s.cash/6?"danger":"ok"}/>
-          <Num label="Runway" value={(proj.rw>=s.pm?s.pm+"+":proj.rw)+" Mo."} status={rs}/>
-          <Num label="MRR" value={fE(s.mrr0)} sub={`+${s.orgG}%`}/>
-          <Num label="Pipeline" value={fE(s.deals.reduce((a,d)=>a+d.val*(d.prob/100),0))} sub={s.deals.length+" Deals"}/>
-          <Num label="Risiken" value={ar.filter(r=>r.sev*r.lik>=12).length+" krit."} status={ar.some(r=>r.sev*r.lik>=12)?"danger":"ok"}/>
-        </div>
-        </div>
-        {projOverview&&<Card>
-          <SH>Projektportfolio-Überblick</SH>
-          <div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:6}}>
-            <Num label="Team-Auslastung (Portfolio)" value={`${projOverview.utilPct}%`} sub="geplante Projektstunden / Gesamtverfuegbarkeit" status={projOverview.utilPct>85?"danger":projOverview.utilPct>70?"warn":"ok"}/>
-            <Num label="Projektkosten inkl. Reserve" value={fE(projOverview.totals.totalWithReserve)} sub={`Reserve ${fE(projOverview.totals.contingency)}`}/>
-            <Num label="Projekt-Erlöse (Worst/Base/Best)" value={fE(projOverview.totals.revenue)} sub={`${fE(projOverview.totals.worst)} / ${fE(projOverview.totals.best)}`}/>
-            <Num label="Finanzoptionen" value={projOverview.options[0]} sub={`Cash deckt ca. ${projOverview.cashCover} Monate inkl. Projekt-Opex`} status={projOverview.cashCover<8?"warn":"ok"}/>
-          </div>
-        </Card>}
-        <div className="lp-surface">
-          <SH>Cash-Entwicklung</SH>
-          <CashChart data={weeklyCashData} height={228}/>
-        </div>
-        <div className="lp-surface">
-        <SH>KPI-Übersicht</SH>
-        <div className="lp-kpi-grid lp-kpi-grid--dash">
-          {kpiRows.map(k=> <KpiTile key={k.id} k={k} showSource onClick={()=>setModal({type:"kpi",id:k.id})}/>)}
-        </div>
-        </div>
-        <div className="lp-surface">
-        <SH>Top-Empfehlungen</SH>
-        {ai.slice(0,3).map((tip,i)=> <Card key={i} accent={tip.p==="high"?C.r8:tip.p==="med"?C.a8:tip.p==="ok"?C.g8:C.bl8}><div style={{display:"flex",gap:4,alignItems:"center",marginBottom:2}}><Badge color={tip.p==="high"?"red":tip.p==="med"?"amber":tip.p==="ok"?"green":"blue"}>{tip.t}</Badge></div><div style={{fontSize:11,color:C.t2}}>{tip.x}</div></Card>)}
-        </div>
-      </div>}
+      {tab==="dash"&&<DashboardPage
+        s={s}
+        fE={fE}
+        nb={nb}
+        proj={proj}
+        rs={rs}
+        ar={ar}
+        ew={ew}
+        ai={ai}
+        buyKpis={buyKpis}
+        procPurchases={procPurchases}
+        invRows={invRows}
+        projOverview={projOverview}
+        weeklyCashData={weeklyCashData}
+        kpiRows={kpiRows}
+        Num={Num}
+        CashChart={CashChart}
+        KpiTile={KpiTile}
+        setModal={setModal}
+      />}
 
       {/* ══ KPIs ══ */}
-      {tab==="kpi"&&<div className="lp-tab-view">
-        <div className="lp-surface"><SH>KPIs</SH>
-        <div style={{fontSize:10,color:C.t3,marginBottom:10,lineHeight:1.4}}>Berechnet aus Cashflow-Modell, Portfolio und Risiko-Engine (keine manuellen Importe).</div>
-        {[...new Set(kpiRows.map(k=>k.cat))].map(cat=> <div key={cat}>
-          <div className="lp-kpi-cat">{cat}</div>
-          <div className="lp-kpi-grid lp-kpi-grid--tab">
-            {kpiRows.filter(k=>k.cat===cat).map(k=> <KpiTile key={k.id} k={k} showSource onClick={()=>setModal({type:"kpi",id:k.id})}/>)}
-          </div>
-        </div>)}</div>
-      </div>}
+      {tab==="kpi"&&<ModulePage title="KPIs" subtitle="Zentrale Kennzahlen aus Cashflow, Portfolio und Risiko-Engine.">
+        <div className="lp-grid-4">
+          <MetricCard title="Kennzahlen gesamt" value={kpiRows.length} trend="alle Kategorien" />
+          <MetricCard title="Finanz-KPIs" value={kpiRows.filter(k=>k.cat==="Finanzen").length} status={kpiRows.some(k=>k.cat==="Finanzen"&&Number(k.v)<0)?"Warnung":"OK"} />
+          <MetricCard title="Risiko-KPIs" value={kpiRows.filter(k=>k.cat==="Risiken").length} status={kpiRows.some(k=>k.cat==="Risiken"&&Number(k.v)>0)?"Warnung":"OK"} />
+          <MetricCard title="Portfolio-KPIs" value={kpiRows.filter(k=>k.cat==="Portfolio").length} trend="projektorientiert" />
+        </div>
+        <div className="lp-surface">
+          <SectionHeader title="KPI-Detailansicht" description="Berechnet aus Cashflow-Modell, Portfolio und Risiko-Engine (keine manuellen Importe)." />
+          {kpiRows.length===0&&<EmptyState title="Keine KPIs verfügbar" description="Sobald Daten vorliegen, erscheinen hier die relevanten Kennzahlen." />}
+          {[...new Set(kpiRows.map(k=>k.cat))].map(cat=> <div key={cat}>
+            <div className="lp-kpi-cat">{cat}</div>
+            <div className="lp-kpi-grid lp-kpi-grid--tab">
+              {kpiRows.filter(k=>k.cat===cat).map(k=> <KpiTile key={k.id} k={k} showSource onClick={()=>setModal({type:"kpi",id:k.id})}/>)}
+            </div>
+          </div>)}
+        </div>
+      </ModulePage>}
 
       {/* ══ CASHFLOW ══ */}
-      {tab==="cash"&&<div className="lp-tab-view lp-cashflow">
+      {tab==="cash"&&<ModulePage title="Cashflow & Finanzen" subtitle="Liquidität, Kostenstruktur und Monatsplanung im Planungshorizont."><div className="lp-tab-view lp-cashflow">
+        <div className="lp-grid-4">
+          <MetricCard title="Aktuelle Liquidität" value={fE(s.cash)} status={s.cash<50000?"Warnung":"OK"} />
+          <MetricCard title="Runway (Plan)" value={`${proj.rw>=s.pm?`${s.pm}+`:proj.rw} Mo.`} status={proj.rw<6?"Kritisch":proj.rw<12?"Warnung":"OK"} />
+          <MetricCard title="Monatlicher Burn" value={fE(nb)} status={nb>s.cash/6?"Warnung":"OK"} />
+          <MetricCard title="Pipeline (gewichtet)" value={fE(Math.round(s.deals.reduce((a,d)=>a+d.val*(d.prob/100),0)))} trend={`${s.deals.length} Deals`} />
+        </div>
         <div className="lp-cash-subtab-wrap">
           <div className="lp-tabbar">{CASH_TABS.map(t=> <button key={t.id} type="button" className={`lp-tab${cashSubTab===t.id?" active":""}`} onClick={()=>setCashSubTab(t.id)}>{t.l}</button>)}</div>
         </div>
@@ -1211,7 +2409,7 @@ export default function App(){
         </div>
 
         <div className="lp-surface lp-cf-panel">
-          <SH>Monatsplanung</SH>
+          <SectionHeader title="Monatsplanung" description={`Alle Werte aus dem Planungshorizont (${s.pm} Monate).`} />
           <p className="lp-cf-help">Alle Werte aus dem Planungshorizont ({s.pm} Monate). Zeile anklicken für die Wochenaufschlüsselung — dieselbe Logik wie in der Grafik oben.</p>
           <div className="lp-cf-table-wrap">
             <table className="lp-cf-table">
@@ -1228,7 +2426,7 @@ export default function App(){
                 <td style={{color:C.co8}}>{m.pc>0?fE(m.pc):"—"}</td>
                 <td style={{fontWeight:600,color:C.r8}}>{fE(m.total)}</td>
                 <td style={{fontWeight:600,color:m.net>=0?C.g8:C.r8}}>{fE(m.net)}</td>
-                <td style={{fontWeight:600,color:m.cash<50000?C.r8:C.t}}>{fE(m.cash)}</td>
+                <td style={{fontWeight:600,color:m.cash<50000?C.r8:C.t,display:"flex",justifyContent:"flex-end",gap:6,alignItems:"center"}}>{fE(m.cash)} <StatusBadge status={m.cash<0?"Kritisch":m.cash<50000?"Warnung":"OK"} /></td>
               </tr>)}</tbody>
             </table>
           </div>
@@ -1239,17 +2437,23 @@ export default function App(){
         {cashSubTab==="exp"&&<CashflowSoon which="exp"/>}
         {cashSubTab==="inc"&&<CashflowSoon which="inc"/>}
         {cashSubTab==="ledger"&&<CashflowSoon which="ledger"/>}
-      </div>}
+      </div></ModulePage>}
 
       {/* ══ SALES / CRM ══ */}
-      {tab==="sales"&&<div className="lp-tab-view lp-crm">
+      {tab==="sales"&&<ModulePage title="Sales & CRM" subtitle="Pipeline, Kontakte und Unternehmen mit konsistenter Vertriebsübersicht."><div className="lp-tab-view lp-crm">
+        <div className="lp-grid-4">
+          <MetricCard title="Deals gesamt" value={(s.deals||[]).length} trend="aktive Pipeline" />
+          <MetricCard title="Pipeline (gew.)" value={fE(s.deals.reduce((a,d)=>a+d.val*(d.prob/100),0))} />
+          <MetricCard title="Kontakte" value={(s.contacts||[]).length} status={(s.contacts||[]).length===0?"Warnung":"OK"} />
+          <MetricCard title="Unternehmen" value={(s.companies||[]).length} status={(s.companies||[]).length===0?"Warnung":"OK"} />
+        </div>
         <div className="lp-cash-subtab-wrap">
           <div className="lp-tabbar">{SALES_TABS.map(t=> <button key={t.id} type="button" className={`lp-tab${salesSubTab===t.id?" active":""}`} onClick={()=>setSalesSubTab(t.id)}>{t.l}</button>)}</div>
         </div>
 
         {salesSubTab==="pipeline"&&<>
         <SH right={<div style={{display:"flex",gap:3,flexWrap:"wrap"}}>{s.wiMode&&<Btn color="wi" onClick={()=>add("deals",{name:"Plan-Deal",co:"",companyId:"",contactId:"",prob:30,val:10000,close:3,cycle:3,stage:"Lead",owner:memberKey(s.team[0])||"",channel:"Outbound",contact:"",nextStep:"",comp:"",risk:"",expMrr:0,pay:[],proc:[],work:[],notes:"",noteLog:[],wi:true})}>+ Plan-Deal</Btn>}<Btn color="primary" onClick={()=>add("deals",{name:"Neuer Deal",co:"",companyId:"",contactId:"",prob:30,val:10000,close:3,cycle:3,stage:"Lead",owner:memberKey(s.team[0])||"",channel:"Outbound",contact:"",nextStep:"",comp:"",risk:"",expMrr:0,pay:[],proc:[],work:[],notes:"",noteLog:[],wi:false})}>+ Deal</Btn></div>}>CRM & Vertrieb — Pipeline</SH>
-        <p className="lp-crm-intro">Opportunities mit gewichteter Pipeline. Verknüpfen Sie Deals im Detail mit Unternehmen und Kontakten aus dem CRM — oder erfassen Sie sie unter den Reitern Kontakte / Unternehmen.</p>
+        <SectionHeader title="CRM & Vertrieb — Pipeline" description="Opportunities mit gewichteter Pipeline. Verknüpfen Sie Deals im Detail mit Unternehmen und Kontakten aus dem CRM." />
         {s.deals.map(d=>{const coL=crmDealCompanyLabel(d,s);const ctL=crmDealContactLabel(d,s);return <Card key={d.id} wi={d.wi}>
           <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:4,flexWrap:"wrap",gap:3}}>
             <div style={{display:"flex",alignItems:"center",gap:4,flexWrap:"wrap"}}>{d.wi&&<Badge color="blue">Plan</Badge>}<span style={{fontWeight:500}}>{d.name}</span>{coL&&<span style={{fontSize:10,color:C.t3}}>@ {coL}</span>}{d.owner&&<Badge color="teal">{d.owner}</Badge>}{d.channel&&<Badge color="purple">{d.channel}</Badge>}</div>
@@ -1272,7 +2476,7 @@ export default function App(){
             {c.email&&<div style={{fontSize:10,color:C.t2,marginTop:4}}>{c.email}</div>}
           </div>;})}
         </div>
-        {(s.contacts||[]).length===0&&<div className="lp-surface" style={{fontSize:11,color:C.t3,padding:16}}>Noch keine Kontakte. „+ Kontakt“ legt einen Datensatz an.</div>}
+        {(s.contacts||[]).length===0&&<EmptyState title="Noch keine Kontakte vorhanden" description="Legen Sie den ersten Kontakt an, um Deals sauber zuzuordnen." />}
         </>}
 
         {salesSubTab==="companies"&&<>
@@ -1289,25 +2493,24 @@ export default function App(){
             </div>;
           })}
         </div>
-        {(s.companies||[]).length===0&&<div className="lp-surface" style={{fontSize:11,color:C.t3,padding:16}}>Noch keine Unternehmen erfasst.</div>}
+        {(s.companies||[]).length===0&&<EmptyState title="Noch keine Unternehmen vorhanden" description="Erfassen Sie ein Unternehmen für strukturierte CRM-Zuordnung." />}
         </>}
 
         {salesSubTab==="activities"&&<CrmSoon/>}
-      </div>}
+      </div></ModulePage>}
 
       {/* ══ CAPACITY ══ */}
-      {tab==="cap"&&<div className="lp-tab-view lp-cap">
+      {tab==="cap"&&<ModulePage title="Mitarbeitende & Kapazität" subtitle="Teamstruktur, Hiring und Auslastung über den Planungshorizont."><div className="lp-tab-view lp-cap">
         <div className="lp-cash-subtab-wrap">
           <div className="lp-tabbar">{CAP_TABS.map(t=> <button key={t.id} type="button" className={`lp-tab${capTab===t.id?" active":""}`} onClick={()=>setCapTab(t.id)}>{t.l}</button>)}</div>
         </div>
         {capTab==="people"&&<>
-          <SH right={<Btn color="primary" onClick={()=>add("team",{name:"Neu",role:"Rolle",cost:5000,cnt:1,hw:40,dept:"Sonstiges",workdays:[1,1,1,1,1,0,0]})}>+ Person</Btn>}>Team &amp; Hiring</SH>
-          <p className="lp-crm-intro">Stammdaten pro Person, gruppiert nach Abteilung. Kosten und Wochenstunden fließen in Cashflow und Kapazität; geplante Hires schalten Sie ein, sobald die Stelle wirksam werden soll.</p>
+          <SectionHeader title="Team & Hiring" description="Stammdaten pro Person, gruppiert nach Abteilung. Kosten und Wochenstunden fließen in Cashflow und Kapazität." actions={<Btn color="primary" onClick={()=>add("team",{name:"Neu",role:"Rolle",email:"",cost:5000,cnt:1,hw:40,dept:"Sonstiges",workdays:[1,1,1,1,1,0,0]})}>+ Person</Btn>} />
           {capPeopleSummary&&<div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:8,marginBottom:10}}>
-            <Num label="Personen" value={String(capPeopleSummary.headcount)} sub="im Team erfasst"/>
-            <Num label="FTE (Σ)" value={String(capPeopleSummary.fte)} sub="Summe Anzahl"/>
-            <Num label="Personalkosten" value={fE(capPeopleSummary.monthly)} sub="pro Monat (Plan)"/>
-            <Num label="Aktive Hires" value={String(capPeopleSummary.hiresOn)} sub="im Cashflow aktiv"/>
+            <MetricCard title="Personen" value={String(capPeopleSummary.headcount)} trend="im Team erfasst"/>
+            <MetricCard title="FTE (Σ)" value={String(capPeopleSummary.fte)} trend="Summe Anzahl"/>
+            <MetricCard title="Personalkosten" value={fE(capPeopleSummary.monthly)} trend="pro Monat (Plan)"/>
+            <MetricCard title="Aktive Hires" value={String(capPeopleSummary.hiresOn)} status={capPeopleSummary.hiresOn>0?"Aktiv":"OK"} />
           </div>}
           {(()=>{const deptGroups=(s.team||[]).reduce((acc,t)=>{const k=t.dept||"Sonstiges";(acc[k]=acc[k]||[]).push(t);return acc;},{});
             const deptSorted=Object.entries(deptGroups).sort(([a],[b])=>a.localeCompare(b,"de"));
@@ -1318,7 +2521,7 @@ export default function App(){
               <Btn small onClick={()=>setDeptOpen(Object.fromEntries(deptKeys.map(k=>[k,true])))}>Alle aufklappen</Btn>
               <Btn small onClick={()=>setDeptOpen(Object.fromEntries(deptKeys.map(k=>[k,false])))}>Alle zuklappen</Btn>
             </div>
-            {deptSorted.length===0&&<div style={{fontSize:11,color:C.t3,padding:"8px 0"}}>Noch keine Teammitglieder — „+ Person“ anlegen.</div>}
+            {deptSorted.length===0&&<EmptyState title="Noch keine Teammitglieder" description="Lege die erste Person an, um Kapazität und Kosten zu planen." />}
             {deptSorted.map(([dept,members])=>{const open=deptOpen[dept]??true;return <div key={dept} style={{marginBottom:8}}>
               <div className="lp-dept-header" onClick={()=>setDeptOpen(p=>({...p,[dept]:!open}))} role="button" tabIndex={0} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setDeptOpen(p=>({...p,[dept]:!open}));}}}>
                 <span style={{color:C.t3,width:12,textAlign:"center"}}>{open?"▾":"▸"}</span>
@@ -1332,6 +2535,7 @@ export default function App(){
                     <div className="lp-member-meta">
                       <Badge color="teal">{t.role}</Badge>
                       <Badge color="blue">{t.dept||"—"}</Badge>
+                      {t.email&&<span style={{fontSize:9,color:C.t3,maxWidth:160,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}} title={t.email}>{t.email}</span>}
                     </div>
                   </div>
                   <div className="lp-member-stats">
@@ -1344,9 +2548,8 @@ export default function App(){
               </div>}
             </div>;})}
           </div>;})()}
-          <SH right={<div style={{display:"flex",gap:3,flexWrap:"wrap"}}>{s.wiMode&&<Btn color="wi" onClick={()=>add("hires",{role:"Plan-Hire",cost:5000,mo:3,on:true,hw:40,dept:"Tech",rampUp:2,wi:true})}>+ Plan</Btn>}<Btn color="primary" onClick={()=>add("hires",{role:"Neue Stelle",cost:5000,mo:3,on:false,hw:40,dept:"Tech",rampUp:1})}>+ Hire</Btn></div>}>Geplante Hires</SH>
-          <p className="lp-crm-intro" style={{marginTop:0}}>Zukünftige Rollen mit Startmonat. Nur eingeschaltete Stellen (&quot;an&quot;) erhöhen die Personalkosten im Modell.</p>
-          {(s.hires||[]).length===0&&<div className="lp-surface" style={{fontSize:11,color:C.t3,padding:12}}>Keine geplanten Hires — optional über „+ Hire“ erfassen.</div>}
+          <SectionHeader title="Geplante Hires" description="Zukünftige Rollen mit Startmonat. Nur eingeschaltete Stellen erhöhen die Personalkosten im Modell." actions={<div style={{display:"flex",gap:3,flexWrap:"wrap"}}>{s.wiMode&&<Btn color="wi" onClick={()=>add("hires",{role:"Plan-Hire",cost:5000,mo:3,on:true,hw:40,dept:"Tech",rampUp:2,wi:true})}>+ Plan</Btn>}<Btn color="primary" onClick={()=>add("hires",{role:"Neue Stelle",cost:5000,mo:3,on:false,hw:40,dept:"Tech",rampUp:1})}>+ Hire</Btn></div>} />
+          {(s.hires||[]).length===0&&<EmptyState title="Keine geplanten Hires" description="Erfasse optional neue Stellen über „+ Hire“." />}
           {(s.hires||[]).map(h=> <Card key={h.id} wi={h.wi}><div style={{display:"flex",alignItems:"center",gap:6,fontSize:11}}><Tog on={!!h.on} set={v=>upd("hires",h.id,{on:v})}/>{h.wi&&<Badge color="blue">Plan</Badge>}<span style={{flex:1,fontWeight:500}}>{h.role}</span><div className="lp-hire-meta"><span className="lp-stat-chip">{fE(h.cost)}</span><span className="lp-stat-chip">ab {mL(h.mo||0,s.sy,s.sm)}</span><span className="lp-stat-chip">{h.rampUp||0} Mo. Einarbeitung</span></div><Btn small onClick={()=>setModal({type:"hire",id:h.id})}>✎</Btn><Btn small color="danger" onClick={()=>rm("hires",h.id)}>×</Btn></div></Card>)}
         </>}
         {capTab==="capacity"&&<div className="lp-surface">
@@ -1411,35 +2614,120 @@ export default function App(){
             <div style={{fontSize:10,color:C.t2,marginTop:6}}>Klick pro Tag wechselt: Volltag → Halbtag → Frei.</div>
           </div>;})}
         </div>}
-      </div>}
+      </div></ModulePage>}
 
       {/* ══ PROJECTS ══ */}
-      {tab==="proj"&&<div className="lp-tab-view lp-proj">
+      {tab==="proj"&&<ModulePage title="Projekte" subtitle="Projektstatus, Meilensteine, Kapazität und Risiken in einer integrierten Sicht."><div className="lp-tab-view lp-proj">
+        <div className="lp-grid-4">
+          <MetricCard title="Aktive Projekte" value={projectPortfolio.active.toString()} trend={`${(s.projects||[]).length} erfasst`} />
+          <MetricCard title="Gesamtbudget" value={fE(projectPortfolio.budget)} status={projectPortfolio.proc>projectPortfolio.budget&&projectPortfolio.budget>0?"Warnung":"OK"} />
+          <MetricCard title="Geplante Erlöse" value={fE(projectPortfolio.revenue)} trend={`Potenzial ${fE(projectPortfolio.revenue-projectPortfolio.proc)}`} />
+          <MetricCard title="Engineering Stunden" value={`${fmt(projectPortfolio.hours)} h`} trend="über alle Projekte" />
+        </div>
         <Card>
-          <div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"flex-start",flexWrap:"wrap"}}>
-            <div>
-              <div style={{fontSize:13,fontWeight:600,marginBottom:3}}>Projektsteuerung für komplexe Anlagen (HW + SW + Linie)</div>
-              <p className="lp-crm-intro" style={{marginBottom:8}}>Alle Eingaben wirken automatisch systemweit: Einkauf in Cashflow, Stunden in Kapazität, Termin- und Abhängigkeitskonflikte in Risiken.</p>
-              <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
-                <Badge color="blue">Einkauf → Cashflow</Badge>
-                <Badge color="teal">Stunden → Kapazität</Badge>
-                <Badge color="amber">Abhängigkeiten → Risiko</Badge>
-                <Badge color="purple">Meilensteine → Finanzierung</Badge>
-              </div>
-            </div>
-            <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
-              <Btn small onClick={()=>setTab("cash")}>Zum Cashflow</Btn>
-              <Btn small onClick={()=>setTab("cap")}>Zur Kapazität</Btn>
-              <Btn small onClick={()=>setTab("risk")}>Zu Risiken</Btn>
-            </div>
+          <SectionHeader
+            title="Projektsteuerung für komplexe Anlagen (HW + SW + Linie)"
+            description="Alle Eingaben wirken systemweit: Einkauf in Cashflow, Stunden in Kapazität, Termin- und Abhängigkeitskonflikte in Risiken."
+            actions={<div style={{display:"flex",gap:4,flexWrap:"wrap"}}><Btn small onClick={()=>setTab("cash")}>Zum Cashflow</Btn><Btn small onClick={()=>setTab("cap")}>Zur Kapazität</Btn><Btn small onClick={()=>setTab("risk")}>Zu Risiken</Btn></div>}
+          />
+          <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
+            <StatusBadge status="Einkauf → Cashflow" />
+            <StatusBadge status="Stunden → Kapazität" />
+            <StatusBadge status="Abhängigkeiten → Risiko" />
+            <StatusBadge status="Meilensteine → Finanzierung" />
           </div>
         </Card>
-        <div className="lp-grid-4" style={{marginBottom:8}}>
-          <Num label="Aktive Projekte" value={projectPortfolio.active.toString()} sub={`${(s.projects||[]).length} gesamt`}/>
-          <Num label="Gesamtbudget" value={fE(projectPortfolio.budget)} sub={`Einkauf ${fE(projectPortfolio.proc)}`} status={projectPortfolio.proc>projectPortfolio.budget&&projectPortfolio.budget>0?"danger":"ok"}/>
-          <Num label="Geplante Erlöse" value={fE(projectPortfolio.revenue)} sub={`Potenzial ${fE(projectPortfolio.revenue-projectPortfolio.proc)}`}/>
-          <Num label="Engineering Stunden" value={`${fmt(projectPortfolio.hours)} h`} sub="Cross-funktional HW/SW"/>
-        </div>
+        {roleCanWi(s)&&s.wiMode&&<Card wi>
+          <div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"flex-start",flexWrap:"wrap",marginBottom:6}}>
+            <div>
+              <div style={{fontSize:12,fontWeight:700,color:C.t,marginBottom:4}}>Plan-Zusatz · durchschnittliche Auftragslage</div>
+              <p className="lp-crm-intro" style={{marginBottom:0,maxWidth:720}}>Schätzen Sie hier <strong>zusätzliche</strong> Projekt-Erlöse, Einkauf und Engineering-Stunden als <strong>Basis pro Monat</strong> (im gewählten Zeitraum). Über <strong>Plan-Quartale</strong> (je 3 Monate ab „Von“) steuern Sie den Auftragsverlauf in Prozent — z. B. linear oder Hockey-Stick — oder tragen Sie eigene Szenarien ein. Wirkt auf Cashflow, Kapazität und Risiko-Checks — nur solange „Was-wäre-wenn“ aktiv ist.</p>
+            </div>
+            <Badge color="blue">Planannahmen</Badge>
+          </div>
+          {(()=>{const wb=mergeWiProjectBlend(s.wiProjectBlend);const toDisp=wb.toMo==null||!Number.isFinite(Number(wb.toMo))?s.pm-1:Number(wb.toMo);const span=wiBlendSpan(wb,s);const nQ=wiBlendQuarterCount(span.from,span.to);const effQ=wiBlendEffectiveQuarterPct(wb,s);return <div className="lp-modal-block" style={{marginBottom:0}}>
+            <div className="lp-edit-grid">
+              <SR label="Von Planmonat" value={wb.fromMo} min={0} max={s.pm-1} step={1} onChange={v=>up(x=>{
+                x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),fromMo:v};
+                const b=mergeWiProjectBlend(x.wiProjectBlend);
+                if(b.wiRampPreset==="custom"){
+                  const sp=wiBlendSpan(b,x);
+                  const n=wiBlendQuarterCount(sp.from,sp.to);
+                  let q=[...(b.quarterlyPct||[])];
+                  while(q.length<n) q.push(q[q.length-1]??100);
+                  if(q.length>n) q=q.slice(0,n);
+                  x.wiProjectBlend={...b,quarterlyPct:q};
+                }
+              })} format={v=>mL(v,s.sy,s.sm)}/>
+              <SR label="Bis Planmonat" value={Math.max(wb.fromMo??0,Math.min(s.pm-1,toDisp))} min={0} max={s.pm-1} step={1} onChange={v=>up(x=>{
+                x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),toMo:v};
+                const b=mergeWiProjectBlend(x.wiProjectBlend);
+                if(b.wiRampPreset==="custom"){
+                  const sp=wiBlendSpan(b,x);
+                  const n=wiBlendQuarterCount(sp.from,sp.to);
+                  let q=[...(b.quarterlyPct||[])];
+                  while(q.length<n) q.push(q[q.length-1]??100);
+                  if(q.length>n) q=q.slice(0,n);
+                  x.wiProjectBlend={...b,quarterlyPct:q};
+                }
+              })} format={v=>mL(v,s.sy,s.sm)}/>
+            </div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:6,alignItems:"center",marginBottom:8}}>
+              <span style={{fontSize:10,color:C.t2,fontWeight:600}}>Auftragsverlauf</span>
+              {[{id:"flat",l:"Konstant 100%"},{id:"linear",l:"Linear"},{id:"hockey",l:"Hockey-Stick"},{id:"custom",l:"Eigene %"}].map(p=>
+                               <Btn key={p.id} type="button" small color={wb.wiRampPreset===p.id?"primary":undefined} onClick={()=>up(x=>{
+                  const b=mergeWiProjectBlend(x.wiProjectBlend);
+                  if(p.id==="custom"){
+                    const seed=wiBlendEffectiveQuarterPct(b,x);
+                    x.wiProjectBlend={...b,wiRampPreset:"custom",quarterlyPct:[...seed]};
+                  }else{
+                    x.wiProjectBlend={...b,wiRampPreset:p.id,quarterlyPct:[]};
+                  }
+                })}>{p.l}</Btn>)}
+            </div>
+            {wb.wiRampPreset!=="custom"&&(wb.monthlyRevExtra>0||wb.monthlyProcExtra>0||wb.monthlyHoursExtra>0)&&<div className="lp-subtle-help" style={{marginBottom:8}}>{nQ} Plan-Quartal(e) im Zeitraum · Kurve: {effQ.map((pct,qi)=>`Q${qi+1} ${pct}%`).join(" · ")} (relativ zur Basis-Monatsrate)</div>}
+            {wb.wiRampPreset==="custom"&&<div style={{marginBottom:10}}>
+              <div className="lp-subtle-help" style={{marginBottom:6}}>Prozent je Quartal (100 % = Ihre Basis-Monatswerte). Q1 = erste drei Monate ab „Von“.</div>
+              <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(148px,1fr))",gap:8}}>
+                {Array.from({length:nQ},(_,qi)=>{
+                  const mo0=span.from+qi*3;
+                  const mo1=Math.min(span.to,span.from+qi*3+2);
+                  const qArr=wb.quarterlyPct||[];
+                  const val=qArr[qi]??effQ[qi]??100;
+                  return <div key={qi}>
+                    <div style={{fontSize:9,color:C.t3,marginBottom:3}}>Q{qi+1} · {mL(mo0,s.sy,s.sm)}–{mL(mo1,s.sy,s.sm)}</div>
+                    <input type="number" min={0} max={400} value={val} onChange={e=>{
+                      const nv=Math.max(0,Math.min(400,+e.target.value||0));
+                      up(x=>{
+                        const b=mergeWiProjectBlend(x.wiProjectBlend);
+                        const sp=wiBlendSpan(b,x);
+                        const n=wiBlendQuarterCount(sp.from,sp.to);
+                        const arr=Array.from({length:n},(_,j)=>(b.quarterlyPct||[])[j]??wiBlendEffectiveQuarterPct({...b,wiRampPreset:"flat"},x)[j]??100);
+                        arr[qi]=nv;
+                        x.wiProjectBlend={...b,wiRampPreset:"custom",quarterlyPct:arr};
+                      });
+                    }} style={{width:"100%",padding:"4px 6px",fontSize:11,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+                  </div>;})}
+              </div>
+            </div>}
+            <div className="lp-edit-grid">
+              <SR label="Zusatz-Erlöse / Monat" value={wb.monthlyRevExtra||0} min={0} max={2e6} step={500} onChange={v=>up(x=>{x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),monthlyRevExtra:Math.max(0,v)};})} format={fmt} suffix=" €"/>
+              <SR label="Zusatz-Einkauf / Monat" value={wb.monthlyProcExtra||0} min={0} max={2e6} step={500} onChange={v=>up(x=>{x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),monthlyProcExtra:Math.max(0,v)};})} format={fmt} suffix=" €"/>
+            </div>
+            <div className="lp-edit-grid">
+              <SR label="Zusatz Eng.-Std. / Monat" value={wb.monthlyHoursExtra||0} min={0} max={4000} step={10} onChange={v=>up(x=>{x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),monthlyHoursExtra:Math.max(0,v)};})} suffix=" h"/>
+              <IR label="Schätz. zusätzl. aktive Aufträge" value={wb.equivActiveExtra||0} type="number" onChange={v=>up(x=>{x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),equivActiveExtra:Math.max(0,Math.round(Number(v)||0))};})} ph="nur KPI, z. B. 2"/>
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:5,fontSize:11}}>
+              <label style={{minWidth:100,color:C.t2,flexShrink:0}}>Kapazität: Stunden auf</label>
+              <select value={wb.capacityOwner||""} onChange={e=>up(x=>{x.wiProjectBlend={...mergeWiProjectBlend(x.wiProjectBlend),capacityOwner:e.target.value};})} style={{flex:1,padding:"3px 6px",fontSize:11,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}>
+                <option value="">Standard (erste Person)</option>
+                {(s.team||[]).map(tm=> <option key={tm.id} value={memberKey(tm)}>{memberKey(tm)} ({tm.role})</option>)}
+              </select>
+            </div>
+            <div className="lp-subtle-help">Leer = erste Person im Team. Stunden wirken in Kapazität / Hiring-Signalen wie eine zusätzliche Last.</div>
+          </div>;})()}
+        </Card>}
         {(hiringSignals.immediate.length>0||hiringSignals.soon.length>0)&&<Card>
           <SH>Kapazitäts- und Hiring-Frühwarnung (nächste 3 Monate)</SH>
           {hiringSignals.immediate.map(sig=><div key={`i-${sig.role}`} style={{fontSize:11,color:C.r8,marginBottom:4}}>
@@ -1461,20 +2749,20 @@ export default function App(){
             <div><div style={{fontWeight:600,marginBottom:3}}>Stationskonflikte</div>{portfolioHotspots.stations.length?portfolioHotspots.stations.map((x,i)=><div key={i} style={{padding:"2px 0",color:C.t2}}>{x}</div>):<div style={{color:C.t3}}>Keine Konflikte</div>}</div>
           </div>
         </Card>}
-        <SH right={<div style={{display:"flex",gap:3,flexWrap:"wrap"}}>{s.userRole==="Leitung"&&<>{s.wiMode&&<Btn color="wi" onClick={()=>add("projects",{name:"Plan-Projekt",status:"Geplant",start:0,end:6,budget:0,wi:true,contingencyPct:12,targetMargin:22,revBestFactor:120,revWorstFactor:75,hardwareNre:0,softwareNre:0,opexMonthly:0,tasks:[],milestones:[],revenue:[]})}>+ Plan</Btn>}<Btn color="primary" onClick={()=>add("projects",{name:"Neues Projekt",status:"Geplant",start:0,end:6,budget:0,wi:false,contingencyPct:12,targetMargin:22,revBestFactor:120,revWorstFactor:75,hardwareNre:0,softwareNre:0,opexMonthly:0,tasks:[],milestones:[],revenue:[]})}>+ Projekt</Btn></>} {s.userRole!=="Leitung"&&<Badge color="amber">Read-only Rolle</Badge>}</div>}>Projektmanagement</SH>
-        {sortedProjects.length===0&&<Card>
-          <div style={{fontSize:11,color:C.t2,lineHeight:1.55}}>Noch keine Projekte erfasst. Legen Sie ein Vorhaben mit „+ Projekt“ an — Budget, Aufgaben und Einkauf wirken dann auf Cashflow, Kapazität und Risiken.</div>
-        </Card>}
-        {sortedProjects.map(pr=>{const st=projectStats(pr,s);const cx=projComplexity[pr.id]||"simple";const cr=projComplexityRank(cx);const isSimple=cx==="simple";const isAdvancedOrMore=cr>=2;const isExpert=cr>=3;const canEdit=s.userRole==="Leitung";const pv={compact:false,fin:isAdvancedOrMore,plan:true,readSetup:isAdvancedOrMore,readFinance:isAdvancedOrMore,readTasks:true,readGates:isAdvancedOrMore,readRev:isAdvancedOrMore,readExpert:isExpert,...(projView[pr.id]||{})};return <Card key={pr.id} wi={pr.wi}>
-          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:4,flexWrap:"wrap",gap:3}}>
-            <div style={{display:"flex",gap:4,alignItems:"center"}}>{pr.wi&&<Badge color="blue">Plan</Badge>}<span style={{fontWeight:500,fontSize:12}}>{pr.name}</span><Badge color={pr.status==="Aktiv"?"green":pr.status==="Done"?"teal":"amber"}>{pr.status}</Badge></div>
-            <div style={{display:"flex",gap:3,flexWrap:"wrap",alignItems:"center"}}>
-              <Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),compact:!pv.compact}}))} title="Minimalansicht">{pv.compact?"▸":"▾"}</Btn>
-              <span style={{fontSize:9,color:C.t3}}>Minimal</span>
-              {!isSimple&&<><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),fin:!pv.fin}}))} title="Finanzen & Fortschritt">{pv.fin?"▾":"▸"}</Btn>
-              <span style={{fontSize:9,color:C.t3}}>Finanzen</span></>}
-              <Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),plan:!pv.plan}}))} title="Ablaufplan">{pv.plan?"▾":"▸"}</Btn>
-              <span style={{fontSize:9,color:C.t3}}>Ablaufplan</span>
+        <SH right={<div style={{display:"flex",gap:3,flexWrap:"wrap"}}>{roleCanEdit(s)&&<>{s.wiMode&&<Btn color="wi" onClick={()=>add("projects",{name:"Plan-Projekt",category:"Kunde",status:"Geplant",start:0,end:6,budget:0,wi:true,contingencyPct:12,targetMargin:22,revBestFactor:120,revWorstFactor:75,hardwareNre:0,softwareNre:0,opexMonthly:0,tasks:[],milestones:[],revenue:[]})}>+ Plan</Btn>}<Btn color="primary" onClick={()=>add("projects",{name:"Neues Projekt",category:"Kunde",status:"Geplant",start:0,end:6,budget:0,wi:false,contingencyPct:12,targetMargin:22,revBestFactor:120,revWorstFactor:75,hardwareNre:0,softwareNre:0,opexMonthly:0,tasks:[],milestones:[],revenue:[]})}>+ Projekt</Btn></>} {!roleCanEdit(s)&&<Badge color="amber">{s.userRole===ROLE_DEMO?"Demo (nur Lesen)":"Read-only Rolle"}</Badge>}</div>}>Projektmanagement</SH>
+        {sortedProjects.length===0&&<EmptyState title="Noch keine Projekte erfasst" description="Legen Sie ein Vorhaben mit „+ Projekt“ an — Budget, Aufgaben und Einkauf wirken dann auf Cashflow, Kapazität und Risiken." />}
+        {groupedProjects.map(group=><div key={group.category} className="lp-proj-group">
+          <div className="lp-proj-group-head">
+            <span className="lp-proj-group-title">{group.category}</span>
+            <span className="lp-proj-group-count">{group.projects.length} Projekt{group.projects.length===1?"":"e"}</span>
+          </div>
+          {group.projects.map(pr=>{const st=projectStats(pr,s);const cx=projComplexity[pr.id]||"simple";const cr=projComplexityRank(cx);const isSimple=cx==="simple";const isAdvancedOrMore=cr>=2;const isExpert=cr>=3;const canEdit=roleCanEdit(s);const pv={compact:false,fin:isAdvancedOrMore,plan:true,readSetup:isAdvancedOrMore,readFinance:isAdvancedOrMore,readTasks:true,readGates:isAdvancedOrMore,readRev:isAdvancedOrMore,readExpert:isExpert,...(projView[pr.id]||{})};return <Card key={pr.id} wi={pr.wi}>
+          <div className="lp-proj-head">
+            <div className="lp-proj-title">{pr.wi&&<Badge color="blue">Plan</Badge>}{pr.demo&&<Badge color="purple">Demo</Badge>}{pr.category&&<Badge color="coral">{pr.category}</Badge>}<span className="lp-proj-title-name">{pr.name}</span><Badge color={pr.status==="Aktiv"?"green":pr.status==="Done"?"teal":"amber"}>{pr.status}</Badge></div>
+            <div className="lp-proj-actions">
+              <button type="button" className={`lp-proj-toggle`} onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),compact:!pv.compact}}))}>{pv.compact?"▸":"▾"} Minimal</button>
+              {!isSimple&&<button type="button" className={`lp-proj-toggle`} onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),fin:!pv.fin}}))}>{pv.fin?"▾":"▸"} Finanzen</button>}
+              <button type="button" className={`lp-proj-toggle`} onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),plan:!pv.plan}}))}>{pv.plan?"▾":"▸"} Ablaufplan</button>
               <select value={cx} onChange={e=>setProjComplexity(v=>({...v,[pr.id]:e.target.value}))} style={{padding:"2px 6px",fontSize:9,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}>
                 <option value="simple">Einfach</option>
                 <option value="advanced">Erweitert</option>
@@ -1485,16 +2773,22 @@ export default function App(){
               {canEdit&&<Btn small color="danger" onClick={()=>rm("projects",pr.id)}>×</Btn>}
             </div>
           </div>
-          <div style={{fontSize:10,color:C.t2,marginBottom:4,display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
+          <div className="lp-proj-meta">
             <span>{mL(pr.start,s.sy,s.sm)} — {mL(pr.end,s.sy,s.sm)}</span>
             <Badge color={st.riskLevel==="high"?"red":st.riskLevel==="med"?"amber":"green"}>{st.riskLevel==="high"?"Critical Path Risk":st.riskLevel==="med"?"Attention":"On Track"}</Badge>
             <Badge color="blue">Fortschritt {st.progress}%</Badge>
           </div>
           {!pv.compact&&<div style={{marginBottom:8}}><Bar value={Math.min(100,Math.max(0,st.progress))} max={100} h={5} track="soft" color={st.progress>=100?C.g8:st.progress>=50?C.bl8:C.a8}/></div>}
           {!pv.compact&&!isSimple&&pv.fin&&<div className="lp-section">
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,paddingBottom:6,borderBottom:`1px solid ${C.b}`}}>
-              <div style={{fontSize:10,fontWeight:700,letterSpacing:".02em",textTransform:"uppercase",color:C.t2}}>Finanzen & Fortschritt</div>
-              <div style={{display:"flex",gap:4,alignItems:"center"}}><div style={{fontSize:9,color:C.t3}}>Live aus Aufgaben, Einkauf und Erlösen aggregiert</div><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),fin:!pv.fin}}))}>▴</Btn></div>
+            <div className="lp-proj-section-head">
+              <div className="lp-proj-section-head-main">
+                <div className="lp-proj-sectitle">Finanzen</div>
+                <div className="lp-proj-section-lead">Budget, Einkauf, Erlöse &amp; Szenarien</div>
+              </div>
+              <div style={{display:"flex",gap:6,alignItems:"flex-start",flexShrink:0}}>
+                <div className="lp-proj-section-help">Live aus Aufgaben, Einkauf und Erlösen aggregiert.</div>
+                <Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),fin:!pv.fin}}))}>▴</Btn>
+              </div>
             </div>
             <div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:6,marginBottom:8}}>
               <Num label="Budget" value={fE(st.budget)} sub={`Einkauf ${fE(st.procCost)}`} status={st.budgetRisk?"danger":"ok"}/>
@@ -1510,8 +2804,11 @@ export default function App(){
             </div>
           </div>}
           {!pv.compact&&isExpert&&<div className="lp-section">
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,paddingBottom:6,borderBottom:`1px solid ${C.b}`}}>
-              <div style={{fontSize:10,fontWeight:700,letterSpacing:".02em",textTransform:"uppercase",color:C.t2}}>Expertensteuerung</div>
+            <div className="lp-proj-section-head">
+              <div className="lp-proj-section-head-main">
+                <div className="lp-proj-sectitle">Expertenmodul</div>
+                <div className="lp-proj-section-lead">Risiko-Kennzahlen &amp; PM-Methodik</div>
+              </div>
               <Badge color="purple">Nur Experte</Badge>
             </div>
             <div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:6}}>
@@ -1520,11 +2817,36 @@ export default function App(){
               <Num label="Kosten zu Erlös" value={st.plannedRevenue>0?`${Math.round((st.procCost/st.plannedRevenue)*100)}%`:"—"} sub={`Proc ${fE(st.procCost)} / Rev ${fE(st.plannedRevenue)}`}/>
               <Num label="Gate-Reife" value={`${(pr.milestones||[]).length?Math.round((pr.milestones||[]).reduce((a,m)=>a+gateProgress(m,pr.tasks,pr.milestones),0)/Math.max(1,(pr.milestones||[]).length)):100}%`} sub={`${(pr.milestones||[]).length} Gates`} />
             </div>
+            {(()=>{const kit=mergePmKit(pr);return <div className="lp-surface" style={{marginTop:10}}>
+              <div className="lp-proj-sectitle" style={{marginBottom:4}}>PM-Methodik</div>
+              <div className="lp-proj-panel-hint" style={{marginBottom:6}}>Gate-ready · gekoppelt an Tasks &amp; Gates</div>
+              <p className="lp-proj-micro" style={{margin:"0 0 10px"}}>Vollständige Pflege im Projekt-Modal unter „Experte“. Termine: .ics-Datei erzeugen (Outlook: Doppelklick oder Import) — Teilnehmer aus Mitarbeitenden-E-Mails. Ohne Backend kein automatischer Versand; Microsoft Graph wäre der nächste Schritt.</p>
+              <div style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:8,fontSize:10}}>
+                <div><strong>Ziel / Nutzen:</strong> {kit.charter.goal||"—"}</div>
+                <div><strong>Sponsor:</strong> {kit.charter.sponsor||"—"}</div>
+                <div><strong>Deliverables:</strong> {kit.deliverables.length} · <strong>RACI:</strong> {kit.raci.length} · <strong>Issues:</strong> {kit.issues.length} · <strong>Changes:</strong> {kit.changeRequests.length}</div>
+                <div><strong>Steering-Termine:</strong> {kit.meetings.length}</div>
+              </div>
+              {kit.meetings.length>0&&<div style={{marginTop:10}}>
+                <div className="lp-proj-sectitle" style={{marginBottom:6}}>Nächste Termine</div>
+                {kit.meetings.slice(0,5).map(m=><div key={m.id} style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap",marginBottom:6}}>
+                  <span className="lp-proj-view-row__pri" style={{fontSize:11}}>{m.title||"Termin"}</span>
+                  <span className="lp-proj-view-row__meta">{m.startLocal||"—"}</span>
+                  <Btn small onClick={()=>{const start=m.startLocal?new Date(m.startLocal):new Date();const end=new Date(start.getTime()+Math.max(15,m.durationMin||60)*60000);const att=teamAttendees(s,m.attendeeTeamIds||[]);downloadIcsFile({title:`${pr.name} · ${m.title||"Steering"}`,description:[m.desc,m.agendaLink?`Link: ${m.agendaLink}`:"",att.length?`Teilnehmer: ${att.map(a=>a.email).join(", ")}`:""].filter(Boolean).join("\n"),location:m.location||"",start,end,attendees:att});}}>Outlook (.ics)</Btn>
+                </div>)}
+              </div>}
+            </div>;})()}
           </div>}
           {!pv.compact&&pv.plan&&<div className="lp-section">
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,paddingBottom:6,borderBottom:`1px solid ${C.b}`}}>
-              <div style={{fontSize:10,fontWeight:700,letterSpacing:".02em",textTransform:"uppercase",color:C.t2}}>Ablaufplan (Gantt nach Stream)</div>
-              <div style={{display:"flex",gap:4,alignItems:"center"}}><div style={{fontSize:9,color:C.t3}}>Phasen, Streams und Gates im Zeitverlauf</div><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),plan:!pv.plan}}))}>▴</Btn></div>
+            <div className="lp-proj-section-head">
+              <div className="lp-proj-section-head-main">
+                <div className="lp-proj-sectitle">Ablaufplan</div>
+                <div className="lp-proj-section-lead">Gantt nach Stream · Timeline · Aufgabenplan</div>
+              </div>
+              <div style={{display:"flex",gap:6,alignItems:"flex-start",flexShrink:0}}>
+                <div className="lp-proj-section-help">Phasen, Streams und Gates im Zeitverlauf.</div>
+                <Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),plan:!pv.plan}}))}>▴</Btn>
+              </div>
             </div>
             <div className="lp-cash-subtab-wrap">
               <div className="lp-tabbar" role="tablist" aria-label={`Ansicht ${pr.name}`}>
@@ -1532,91 +2854,55 @@ export default function App(){
                   <button key={sub.id} type="button" role="tab" aria-selected={(projTabs[pr.id]||"read")===sub.id} className={`lp-tab${(projTabs[pr.id]||"read")===sub.id?" active":""}`} onClick={()=>setProjTabs(p=>({...p,[pr.id]:sub.id}))}>{sub.l}</button>)}
               </div>
             </div>
-            {(projTabs[pr.id]||"read")==="read"&&<div style={{display:"grid",gap:8}}>
-              <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
-                {!isSimple&&<div style={{display:"flex",gap:3,alignItems:"center"}}><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),readSetup:!pv.readSetup}}))}>{pv.readSetup?"▾":"▸"}</Btn><span style={{fontSize:9,color:C.t3}}>Projekt-Setup</span></div>}
-                {!isSimple&&<div style={{display:"flex",gap:3,alignItems:"center"}}><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),readFinance:!pv.readFinance}}))}>{pv.readFinance?"▾":"▸"}</Btn><span style={{fontSize:9,color:C.t3}}>Finanz/Szenario</span></div>}
-                <div style={{display:"flex",gap:3,alignItems:"center"}}><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),readTasks:!pv.readTasks}}))}>{pv.readTasks?"▾":"▸"}</Btn><span style={{fontSize:9,color:C.t3}}>Aufgaben</span></div>
-                {!isSimple&&<div style={{display:"flex",gap:3,alignItems:"center"}}><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),readGates:!pv.readGates}}))}>{pv.readGates?"▾":"▸"}</Btn><span style={{fontSize:9,color:C.t3}}>Gates</span></div>}
-                {!isSimple&&<div style={{display:"flex",gap:3,alignItems:"center"}}><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),readRev:!pv.readRev}}))}>{pv.readRev?"▾":"▸"}</Btn><span style={{fontSize:9,color:C.t3}}>Einnahmen</span></div>}
-                {isExpert&&<div style={{display:"flex",gap:3,alignItems:"center"}}><Btn small onClick={()=>setProjView(v=>({...v,[pr.id]:{...(v[pr.id]||{}),readExpert:!pv.readExpert}}))}>{pv.readExpert?"▾":"▸"}</Btn><span style={{fontSize:9,color:C.t3}}>Expert-Analyse</span></div>}
+            {(projTabs[pr.id]||"read")==="read"&&<div className="lp-proj-view-stack">
+              <div className="lp-proj-view-card">
+                <div className="lp-proj-view-card-h">
+                  <span className="lp-proj-view-card-t">Projektübersicht</span>
+                  <span className="lp-proj-view-card-s">KPIs</span>
+                </div>
+                <div className="lp-proj-view-card-b">
+                <div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:6}}>
+                  <Num label="Tasks" value={String((pr.tasks||[]).length)} sub={`davon ${taskPlanSort(pr.tasks||[]).filter(t=>t.status==="Done").length} done`}/>
+                  <Num label="Gates" value={String((pr.milestones||[]).length)} sub={`${Math.round((pr.milestones||[]).reduce((a,m)=>a+gateProgress(m,pr.tasks,pr.milestones),0)/Math.max(1,(pr.milestones||[]).length||1))||0}% Reife`}/>
+                  <Num label="Einkauf" value={fE((pr.tasks||[]).reduce((a,t)=>a+((t.proc||[]).reduce((b,p)=>b+(p.cost||0),0)),0))}/>
+                  <Num label="Einnahmen" value={fE((pr.revenue||[]).reduce((a,r)=>a+(r.amt||0),0))}/>
+                </div>
+                </div>
               </div>
-              {pv.readSetup&&!isSimple&&<div className="lp-surface">
-                <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:5}}>Projekt-Setup (Read-only)</div>
-                <div style={{display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:6,fontSize:10}}>
-                  <div><strong>Name:</strong> {pr.name}</div>
-                  <div><strong>Status:</strong> {pr.status}</div>
-                  <div><strong>Zeitraum:</strong> {mL(pr.start,s.sy,s.sm)} — {mL(pr.end,s.sy,s.sm)}</div>
-                  <div><strong>Streams:</strong> {getProjectStreams(pr).join(", ")||"—"}</div>
-                  <div><strong>Tasks:</strong> {(pr.tasks||[]).length}</div>
-                  <div><strong>Abhängigkeiten:</strong> {(pr.tasks||[]).reduce((a,t)=>a+((t.deps||[]).length||0),0)}</div>
+              <div className="lp-proj-view-card">
+                <div className="lp-proj-view-card-h">
+                  <span className="lp-proj-view-card-t">Nächste Aufgaben</span>
+                  <span className="lp-proj-view-card-s">Top 5</span>
                 </div>
-              </div>}
-              {pv.readFinance&&!isSimple&&<div className="lp-surface">
-                <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:5}}>Finanz- und Szenarioplanung (Read-only)</div>
-                <div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:5}}>
-                  <Num label="Budget" value={fE(pr.budget||0)} sub={`Reserve ${pr.contingencyPct??12}%`}/>
-                  <Num label="NRE HW/SW" value={fE((pr.hardwareNre||0)+(pr.softwareNre||0))} sub={`${fE(pr.hardwareNre||0)} / ${fE(pr.softwareNre||0)}`}/>
-                  <Num label="Revenue Best/Worst" value={fE(st.revBase)} sub={`${fE(st.revBest)} / ${fE(st.revWorst)}`}/>
-                  <Num label="Opex & Marge" value={fE(pr.opexMonthly||0)} sub={`Ziel ${pr.targetMargin??22}%`}/>
-                </div>
-              </div>}
-              {pv.readTasks&&<div className="lp-surface">
-                <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:5}}>Aufgaben inkl. 5 Ebenen (Read-only)</div>
-                <div style={{fontSize:9,color:C.t3,marginBottom:6}}>Meine To-dos: {taskPlanSort(pr.tasks||[]).filter(t=>(t.owner||"")===(s.currentUser||"")).length} Aufgaben für {s.currentUser||"—"}</div>
-                {taskPlanSort(pr.tasks||[]).length===0&&<div style={{fontSize:10,color:C.t3,marginBottom:8}}>Keine Aufgaben erfasst — über „Bearbeiten“ im Projekt-Modal anlegen.</div>}
-                {taskPlanSort(pr.tasks||[]).map((t,ti)=>{const tn=taskObj(t);return <div key={ti} style={{border:`1px solid ${C.b}`,borderRadius:8,padding:6,marginBottom:6}}>
-                  <div style={{display:"flex",gap:4,flexWrap:"wrap",alignItems:"center",fontSize:10,marginBottom:4}}>
-                    <span style={{fontWeight:600}}>{tn.name}</span>
-                    <Badge color={(tn.gateMode||"required")==="optional"?"blue":"purple"}>{(tn.gateMode||"required")==="optional"?"Optional":"Notwendig"}</Badge>
-                    <span style={{color:C.t3}}>{tn.owner||"—"}</span>
-                    <span style={{color:C.t3}}>{mL(tn.s||0,s.sy,s.sm)} W{clampW(tn.sWeek)} — {mL(tn.e||0,s.sy,s.sm)} W{clampW(tn.eWeek)}</span>
-                    <span style={{color:C.t3}}>{(tn.deps||[]).length>0?`${(tn.deps||[]).length} Abh.`:`Prio P${tn.priority??3}`}</span>
-                  </div>
-                  <WorkTreeReadOnly nodes={tn.subtasks||[]} maxDepth={5}/>
-                </div>;})}
-              </div>}
-              {pv.readGates&&<div className="lp-surface">
-                <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:5}}>Gates & Checklisten (Read-only)</div>
-                {!(pr.milestones||[]).length&&<div style={{fontSize:10,color:C.t3,marginBottom:8}}>Keine Gates definiert.</div>}
-                {(pr.milestones||[]).map((m0,mi)=>{const m=gateObj(m0,pr.start);const checks=gateChecklistForProject(m,pr.tasks,pr.milestones);return <div key={mi} style={{border:`1px solid ${C.b}`,borderRadius:8,padding:6,marginBottom:6}}>
-                  <div style={{display:"flex",gap:4,alignItems:"center",marginBottom:4}}>
-                    <span style={{fontWeight:600,fontSize:10}}>{m.name}</span>
-                    <span style={{fontSize:10,color:C.t3}}>{mL(m.mo,s.sy,s.sm)} W{m.week}</span>
-                    <Badge color={gateProgress(m,pr.tasks,pr.milestones)===100?"green":"amber"}>{gateProgress(m,pr.tasks,pr.milestones)}%</Badge>
-                  </div>
-                  {checks.map((c,ci)=><div key={ci} style={{marginBottom:4,paddingLeft:4}}>
-                    <div style={{display:"flex",gap:4,alignItems:"center",fontSize:9,flexWrap:"wrap"}}>
-                      <Badge color={c.done?"green":"amber"}>{c.done?"Done":"Offen"}</Badge>
-                      <span style={{fontWeight:500}}>{c.text}</span>
-                      <span style={{color:C.t3}}>{c.owner||"—"}</span>
-                      <span style={{color:C.t3}}>{mL(c.s||0,s.sy,s.sm)} W{clampW(c.sWeek)} — {mL(c.e||0,s.sy,s.sm)} W{clampW(c.eWeek)}</span>
-                      <Badge color={c.required===false?"blue":"purple"}>{c.required===false?"Optional":"Notwendig"}</Badge>
-                    </div>
-                    <WorkTreeReadOnly nodes={c.subtasks||[]} maxDepth={5}/>
-                  </div>)}
-                </div>;})}
-              </div>}
-              {pv.readRev&&<div className="lp-surface">
-                <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:5}}>Projekt-Einnahmen (Read-only)</div>
-                {(pr.revenue||[]).length===0&&<div style={{fontSize:10,color:C.t3}}>—</div>}
-                {(pr.revenue||[]).map((r,ri)=><div key={ri} style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`0.5px solid ${C.b}`,fontSize:10}}>
-                  <span>{r.l}</span><span>{fE(r.amt)} · {mL(r.mo,s.sy,s.sm)} W{clampW(r.week)}</span>
+                <div className="lp-proj-view-card-b">
+                {taskPlanSort(pr.tasks||[]).slice(0,5).map((t,ti)=><div key={ti} className="lp-proj-view-row">
+                  <span className="lp-proj-view-row__pri">{t.name}</span><span className="lp-proj-view-row__meta">{t.owner||"—"} · {mL(t.s||0,s.sy,s.sm)}–{mL(t.e||0,s.sy,s.sm)}</span>
                 </div>)}
+                {(pr.tasks||[]).length===0&&<div className="lp-proj-micro" style={{marginTop:0}}>Noch keine Aufgaben angelegt.</div>}
+                </div>
+              </div>
+              {!isSimple&&<div className="lp-proj-view-card">
+                <div className="lp-proj-view-card-h">
+                  <span className="lp-proj-view-card-t">Gates &amp; Einnahmen</span>
+                  <span className="lp-proj-view-card-s">Ausschnitt</span>
+                </div>
+                <div className="lp-proj-view-card-b">
+                {(pr.milestones||[]).slice(0,4).map((m0,mi)=>{const m=gateObj(m0,pr.start);return <div key={mi} className="lp-proj-view-row">
+                  <span className="lp-proj-view-row__pri">{m.name}</span><span className="lp-proj-view-row__meta">{mL(m.mo,s.sy,s.sm)} W{m.week} · {gateProgress(m,pr.tasks,pr.milestones)}%</span>
+                </div>;})}
+                {(pr.revenue||[]).slice(0,3).map((r,ri)=><div key={`r-${ri}`} className="lp-proj-view-row">
+                  <span className="lp-proj-view-row__pri">{r.l}</span><span className="lp-proj-view-row__meta" style={{color:C.g8}}>{fE(r.amt)} · {mL(r.mo,s.sy,s.sm)}</span>
+                </div>)}
+                </div>
               </div>}
-              {pv.readExpert&&isExpert&&<div className="lp-surface">
-                <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:5}}>Expert-Analyse (Read-only)</div>
-                <div style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:8}}>
-                  <div style={{fontSize:10}}>
-                    <div style={{fontWeight:600,marginBottom:3}}>Top Abhängigkeitsrisiken</div>
-                    {(st.dependencyIssues||[]).slice(0,4).map((d,i)=><div key={i} style={{padding:"3px 0",borderBottom:`0.5px solid ${C.b}`,color:C.t2}}>{d}</div>)}
-                    {(!st.dependencyIssues||st.dependencyIssues.length===0)&&<div style={{color:C.t3}}>Keine kritischen Ketten erkannt.</div>}
-                  </div>
-                  <div style={{fontSize:10}}>
-                    <div style={{fontWeight:600,marginBottom:3}}>Kapazitäts-Hotspots</div>
-                    {(st.capacityWarnings||[]).slice(0,4).map((d,i)=><div key={i} style={{padding:"3px 0",borderBottom:`0.5px solid ${C.b}`,color:C.t2}}>{d}</div>)}
-                    {(!st.capacityWarnings||st.capacityWarnings.length===0)&&<div style={{color:C.t3}}>Keine Hotspots erkannt.</div>}
-                  </div>
+              {isExpert&&<div className="lp-proj-view-card">
+                <div className="lp-proj-view-card-h">
+                  <span className="lp-proj-view-card-t">Expert-Hinweise</span>
+                  <span className="lp-proj-view-card-s">Analyse</span>
+                </div>
+                <div className="lp-proj-view-card-b">
+                <div className="lp-proj-panel-hint" style={{marginBottom:0}}>Abhängigkeiten: {st.dependencyIssues.length||0} · Kapazitäts-Hotspots: {st.capacityWarnings.length||0}</div>
+                <div className="lp-proj-micro">Detailpflege inkl. PM-Methodik im Bearbeiten-Modal.</div>
                 </div>
               </div>}
             </div>}
@@ -1632,16 +2918,22 @@ export default function App(){
               </div>;
             })}
             </div>
-            {(pr.tasks||[]).length===0&&<div style={{fontSize:10,color:C.t3,marginBottom:8}}>Noch keine Aufgaben — Streams erscheinen nach Anlage im Projekt-Modal.</div>}
-            {!isSimple&&pr.milestones?.length>0&&<div>
-              <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:4}}>Gate-Timeline</div>
+            {(pr.tasks||[]).length===0&&<div className="lp-proj-micro" style={{marginBottom:10}}>Noch keine Aufgaben — Streams erscheinen nach Anlage im Projekt-Modal.</div>}
+            {!isSimple&&pr.milestones?.length>0&&<div style={{marginTop:4}}>
+              <div className="lp-proj-panel-hint">Gate-Timeline</div>
               <div className="lp-ms-rail">
                 {pr.milestones.map((m0,mi)=>{const m=gateObj(m0,pr.start);const total=Math.max(1,(pr.end||0)-(pr.start||0));const l=((m.mo-pr.start)/total*100);return <div key={`m-pill-${mi}`} className="lp-ms-item" style={{left:Math.max(2,Math.min(98,l))+"%"}} title={`${m.name} (${mL(m.mo,s.sy,s.sm)} W${m.week}) · ${gateProgress(m,pr.tasks,pr.milestones)}%`}>{m.name} · {mL(m.mo,s.sy,s.sm)} W{m.week} · {gateProgress(m,pr.tasks,pr.milestones)}%</div>;})}
               </div>
             </div>}
             </>}
             {(projTabs[pr.id]||"read")==="tasks"&&<div style={{overflowX:"auto"}}>
-              <div style={{fontSize:10,fontWeight:600,color:C.t2,marginBottom:6}}>Gantt nach Verantwortlichen</div>
+              <div className="lp-proj-section-head" style={{marginBottom:10}}>
+                <div className="lp-proj-section-head-main">
+                  <div className="lp-proj-sectitle">Aufgabenplan</div>
+                  <div className="lp-proj-section-lead">Gantt nach Verantwortlichen · Tabelle</div>
+                </div>
+              </div>
+              <div className="lp-proj-panel-hint" style={{marginBottom:8}}>Pro Zeile: zugewiesene Person und Balken über den Planungszeitraum.</div>
               <div style={{minWidth:720,marginBottom:8}}>
                 <div style={{display:"grid",gridTemplateColumns:"160px 1fr",gap:6,marginBottom:4}}>
                   <div />
@@ -1662,16 +2954,27 @@ export default function App(){
               </table>
             </div>}
           </div>}
-          {st.dependencyIssues.length>0&&<div style={{fontSize:10,color:C.r8,marginBottom:4}}>Abhängigkeitskonflikte: {st.dependencyIssues.slice(0,2).join(" · ")}{st.dependencyIssues.length>2?" …":""}</div>}
-          {st.capacityWarnings.length>0&&<div style={{fontSize:10,color:C.a8,marginBottom:4}}>Kapazitätswarnung: {st.capacityWarnings.join(", ")}</div>}
-          {!isSimple&&pr.milestones?.length>0&&<div style={{fontSize:10,color:C.t2}}><strong style={{fontWeight:500,color:C.t}}>Gates:</strong> {pr.milestones.map(m0=>{const m=gateObj(m0,pr.start);return `${m.name} (${mL(m.mo,s.sy,s.sm)} W${m.week} · ${gateProgress(m,pr.tasks,pr.milestones)}%)`;}).join(" → ")}</div>}
-          {!isSimple&&pr.revenue?.length>0&&<div style={{fontSize:10,color:C.g8}}><strong style={{fontWeight:500}}>Einnahmen:</strong> {pr.revenue.map(r=>`${r.l}: ${fE(r.amt)} (${mL(r.mo,s.sy,s.sm)})`).join(" → ")}</div>}
-          <div style={{fontSize:10,color:C.t3}}>Einkauf: {fE(pr.tasks?.reduce((a,t)=>a+(t.proc?.reduce((b,p)=>b+p.cost,0)||0),0)||0)} · Stunden: {pr.tasks?.reduce((a,t)=>a+t.h,0)||0}h</div>
+          <div className="lp-proj-card-foot">
+          {st.dependencyIssues.length>0&&<div className="lp-proj-card-foot-line" style={{color:C.r8}}>Abhängigkeitskonflikte: {st.dependencyIssues.slice(0,2).join(" · ")}{st.dependencyIssues.length>2?" …":""}</div>}
+          {st.capacityWarnings.length>0&&<div className="lp-proj-card-foot-line" style={{color:C.a8}}>Kapazitätswarnung: {st.capacityWarnings.join(", ")}</div>}
+          {!isSimple&&pr.milestones?.length>0&&<div className="lp-proj-card-foot-line"><span style={{fontSize:9,fontWeight:800,letterSpacing:".06em",textTransform:"uppercase",color:C.t3}}>Gates </span>{pr.milestones.map(m0=>{const m=gateObj(m0,pr.start);return `${m.name} (${mL(m.mo,s.sy,s.sm)} W${m.week} · ${gateProgress(m,pr.tasks,pr.milestones)}%)`;}).join(" → ")}</div>}
+          {!isSimple&&pr.revenue?.length>0&&<div className="lp-proj-card-foot-line" style={{color:C.g8}}><span style={{fontSize:9,fontWeight:800,letterSpacing:".06em",textTransform:"uppercase",color:C.t3}}>Einnahmen </span>{pr.revenue.map(r=>`${r.l}: ${fE(r.amt)} (${mL(r.mo,s.sy,s.sm)})`).join(" → ")}</div>}
+          <div className="lp-proj-card-foot-line lp-proj-card-foot-line--muted">Einkauf {fE(pr.tasks?.reduce((a,t)=>a+(t.proc?.reduce((b,p)=>b+p.cost,0)||0),0)||0)} · Stunden {pr.tasks?.reduce((a,t)=>a+t.h,0)||0}h</div>
+          </div>
         </Card>;})}
-      </div>}
+        </div>)}
+      </div></ModulePage>}
 
       {/* ══ FUNDING ══ */}
-      {tab==="fund"&&<div className="lp-tab-view">
+      {tab==="fund"&&<ModulePage title="Finanzierung" subtitle="Funding-Runden, Wahrscheinlichkeiten und Dilution transparent planen."><div className="lp-tab-view">
+        <div className="lp-grid-4">
+          {(()=>{const total=s.rounds.reduce((a,r)=>a+(r.amt||0),0);const expected=s.rounds.reduce((a,r)=>a+((r.amt||0)*((r.prob||0)/100)),0);const avgDil=s.rounds.length?Math.round(s.rounds.reduce((a,r)=>a+(r.dil||0),0)/s.rounds.length):0;const done=s.rounds.filter(r=>r.status==="Done").length;return <>
+            <MetricCard title="Geplantes Volumen" value={fE(total)} trend={`${s.rounds.length} Runden`} />
+            <MetricCard title="Expected Funding" value={fE(expected)} trend="wahrscheinlichkeitsgewichtet" />
+            <MetricCard title="Ø Dilution" value={`${avgDil}%`} status={avgDil>18?"Warnung":"OK"} />
+            <MetricCard title="Abgeschlossen" value={`${done}`} status={done>0?"OK":"Warnung"} />
+          </>;})()}
+        </div>
         <Card>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10,flexWrap:"wrap"}}>
             <div>
@@ -1681,16 +2984,8 @@ export default function App(){
             <Btn color="primary" onClick={()=>add("rounds",{name:"Neue Runde",amt:5e5,mo:8,prob:40,dil:15,status:"Plan",lead:"",metrics:""})}>+ Runde</Btn>
           </div>
         </Card>
-        <div className="lp-grid-4">
-          {(()=>{const total=s.rounds.reduce((a,r)=>a+(r.amt||0),0);const expected=s.rounds.reduce((a,r)=>a+((r.amt||0)*((r.prob||0)/100)),0);const avgDil=s.rounds.length?Math.round(s.rounds.reduce((a,r)=>a+(r.dil||0),0)/s.rounds.length):0;const done=s.rounds.filter(r=>r.status==="Done").length;return <>
-            <Num label="Geplantes Volumen" value={fE(total)} sub={`${s.rounds.length} Runden`} />
-            <Num label="Expected Funding" value={fE(expected)} sub="Wahrscheinlichkeitsgewichtet" />
-            <Num label="Ø Dilution" value={`${avgDil}%`} sub="über alle Runden" status={avgDil>18?"warn":"ok"} />
-            <Num label="Abgeschlossen" value={`${done}`} sub="Status Done" status={done>0?"ok":"warn"} />
-          </>;})()}
-        </div>
         <div className="lp-surface">
-          <SH>Runden-Plan</SH>
+          <SectionHeader title="Runden-Plan" description="Details zu Betrag, Timing, Wahrscheinlichkeit und Verwässerung je Runde." />
           {s.rounds.map(r=>{const pm=r.dil>0?Math.round(r.amt/r.dil*100):0;return <div key={r.id} style={{border:`1px solid ${C.b}`,borderRadius:10,padding:8,marginBottom:8,background:C.bg2}}>
             <div style={{display:"flex",justifyContent:"space-between",marginBottom:6,flexWrap:"wrap",gap:4,alignItems:"center"}}>
               <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
@@ -1717,10 +3012,18 @@ export default function App(){
           <SH>Gründer-Anteil</SH>
           {(()=>{let rem=100;return <div>{s.rounds.map(r=>{rem-=r.dil;return <div key={r.id} style={{display:"grid",gridTemplateColumns:"1.2fr .6fr .6fr",gap:8,alignItems:"center",padding:"4px 0",borderBottom:`0.5px solid ${C.b}`,fontSize:11}}><span>{r.name}</span><span style={{color:C.r8,textAlign:"right"}}>-{r.dil}%</span><span style={{fontWeight:600,textAlign:"right"}}>{Math.max(0,rem).toFixed(1)}%</span></div>;})}<div style={{display:"grid",gridTemplateColumns:"1.2fr .6fr .6fr",gap:8,paddingTop:6,fontSize:12,fontWeight:700}}><span>Verbleibend</span><span></span><span style={{textAlign:"right"}}>{Math.max(0,rem).toFixed(1)}%</span></div></div>;})()}
         </div>
-      </div>}
+      </div></ModulePage>}
 
       {/* ══ RISKS ══ */}
-      {tab==="risk"&&<div className="lp-tab-view">
+      {tab==="risk"&&<ModulePage title="Risiken" subtitle="Operative und finanzielle Risiken priorisieren und Maßnahmen steuern."><div className="lp-tab-view">
+        <div className="lp-grid-4">
+          {(()=>{const all=[...ar,...(s.risks||[])];const high=all.filter(r=>(r.sev||0)*(r.lik||0)>=12).length;const med=all.filter(r=>{const sc=(r.sev||0)*(r.lik||0);return sc>=6&&sc<12;}).length;const autoCnt=ar.length;const manCnt=(s.risks||[]).length;return <>
+            <MetricCard title="Gesamtrisiken" value={`${all.length}`} trend={`${autoCnt} Auto · ${manCnt} Manuell`} />
+            <MetricCard title="Kritisch" value={`${high}`} status={high>0?"Kritisch":"OK"} />
+            <MetricCard title="Mittel" value={`${med}`} status={med>0?"Warnung":"OK"} />
+            <MetricCard title="Top-Exposure" value={`${all.reduce((a,r)=>Math.max(a,(r.sev||0)*(r.lik||0)),0)}`} trend="maximaler Score" />
+          </>;})()}
+        </div>
         <Card>
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10,flexWrap:"wrap"}}>
             <div>
@@ -1730,14 +3033,6 @@ export default function App(){
             <Btn color="primary" onClick={()=>add("risks",{n:"Neu",sev:2,lik:2,cat:"Sonstiges",src:"",fix:""})}>+ Risiko</Btn>
           </div>
         </Card>
-        <div className="lp-grid-4">
-          {(()=>{const all=[...ar,...(s.risks||[])];const high=all.filter(r=>(r.sev||0)*(r.lik||0)>=12).length;const med=all.filter(r=>{const sc=(r.sev||0)*(r.lik||0);return sc>=6&&sc<12;}).length;const autoCnt=ar.length;const manCnt=(s.risks||[]).length;return <>
-            <Num label="Gesamtrisiken" value={`${all.length}`} sub={`${autoCnt} Auto · ${manCnt} Manuell`} />
-            <Num label="Kritisch" value={`${high}`} sub="Score ≥ 12" status={high>0?"danger":"ok"} />
-            <Num label="Mittel" value={`${med}`} sub="Score 6-11" status={med>0?"warn":"ok"} />
-            <Num label="Top-Exposure" value={`${all.reduce((a,r)=>Math.max(a,(r.sev||0)*(r.lik||0)),0)}`} sub="Maximaler Score" />
-          </>;})()}
-        </div>
         <div className="lp-surface"><SH>Risiko-Matrix</SH>
         <RiskMatrix risks={allR}/>
         </div>
@@ -1750,7 +3045,7 @@ export default function App(){
               <span style={{color:C.t2,textAlign:"right"}}>{w.detail}</span>
             </div>)}
           </div>}
-          {ar.length===0&&<div style={{fontSize:10,color:C.t3}}>Keine automatisch erkannten Risiken.</div>}
+          {ar.length===0&&<EmptyState title="Keine automatisch erkannten Risiken" description="Sobald Frühwarnungen erkannt werden, erscheinen sie in dieser Liste." />}
           {ar.map((r,i)=> <div key={i} style={{border:`1px solid ${C.b}`,borderRadius:10,padding:8,marginBottom:6,background:C.bg2}}>
             <div style={{display:"flex",gap:4,marginBottom:3,alignItems:"center",flexWrap:"wrap"}}>
               <Badge color={r.sev*r.lik>=15?"red":"amber"}>S{r.sev} × L{r.lik} = {r.sev*r.lik}</Badge>
@@ -1762,7 +3057,7 @@ export default function App(){
         </div>
         <div className="lp-surface">
           <SH>Manuell</SH>
-          {(s.risks||[]).length===0&&<div style={{fontSize:10,color:C.t3}}>Noch keine manuellen Risiken erfasst.</div>}
+          {(s.risks||[]).length===0&&<EmptyState title="Noch keine manuellen Risiken erfasst" description="Legen Sie ein Risiko an, um Maßnahmen und Prioritäten zu steuern." />}
           {s.risks.map(r=> <div key={r.id} style={{border:`1px solid ${C.b}`,borderRadius:10,padding:8,marginBottom:6,background:C.bg2}}>
             <div style={{display:"flex",justifyContent:"space-between",marginBottom:4,gap:6,flexWrap:"wrap",alignItems:"center"}}>
               <div style={{display:"flex",gap:4,alignItems:"center",flexWrap:"wrap"}}>
@@ -1779,33 +3074,78 @@ export default function App(){
             <div style={{fontSize:10,color:C.t2,marginTop:4}}>{r.src||"—"} → {r.fix||"—"}</div>
           </div>)}
         </div>
-      </div>}
+      </div></ModulePage>}
 
       {/* ══ AI COPILOT ══ */}
-      {tab==="ai"&&<div className="lp-tab-view">
-        <SH>AI Copilot — Analyse & Empfehlungen</SH>
+      {tab==="ai"&&<ModulePage title="AI Copilot" subtitle="Analyse und priorisierte Empfehlungen für die nächsten Schritte."><div className="lp-tab-view">
+        <SectionHeader title="AI Copilot — Analyse & Empfehlungen" description="Priorisierte Hinweise aus aktuellen KPI-, Risiko- und Planungsdaten." />
+        <div className="lp-grid-4">
+          <MetricCard title="Empfehlungen gesamt" value={ai.length} />
+          <MetricCard title="Dringend" value={ai.filter(t=>t.p==="high").length} status={ai.some(t=>t.p==="high")?"Kritisch":"OK"} />
+          <MetricCard title="Wichtig" value={ai.filter(t=>t.p==="med").length} status={ai.some(t=>t.p==="med")?"Warnung":"OK"} />
+          <MetricCard title="Positiv / Info" value={ai.filter(t=>t.p==="ok"||t.p==="info").length} trend="stabile Signale" />
+        </div>
+        {ai.length===0&&<EmptyState title="Keine Empfehlungen verfügbar" description="Sobald neue Analysen vorliegen, erscheinen priorisierte Hinweise hier." />}
         {ai.map((tip,i)=> <Card key={i} accent={tip.p==="high"?C.r8:tip.p==="med"?C.a8:tip.p==="ok"?C.g8:C.bl8}><div style={{display:"flex",gap:3,marginBottom:2}}><Badge color={tip.p==="high"?"red":tip.p==="med"?"amber":tip.p==="ok"?"green":"blue"}>{tip.p==="high"?"Dringend":tip.p==="med"?"Wichtig":tip.p==="ok"?"Positiv":"Info"}</Badge><span style={{fontWeight:500,fontSize:11}}>{tip.t}</span></div><div style={{fontSize:11,color:C.t2,lineHeight:1.6}}>{tip.x}</div></Card>)}
-      </div>}
+      </div></ModulePage>}
 
       {/* ══ SETTINGS ══ */}
-      {tab==="set"&&<div className="lp-tab-view">
-        <div className="lp-surface"><SH>Einstellungen</SH>
-        <IR label="Firmenname" value={s.name} onChange={v=>up(x=>{x.name=v;})}/>
-        <Sel label="Rolle" value={s.userRole||"Leitung"} onChange={v=>up(x=>{x.userRole=v;})} options={["Leitung","Mitarbeitend"]}/>
-        <Sel label="Aktueller User" value={s.currentUser||memberKey(s.team?.[0]||{})} onChange={v=>up(x=>{x.currentUser=v;})} options={[...new Set((s.team||[]).map(t=>memberKey(t)).filter(Boolean))]}/>
-        <SR label="Planungshorizont" value={s.pm} min={6} max={48} step={1} onChange={v=>up(x=>{x.pm=v;})} suffix=" Mo."/>
-        <SR label="Startjahr" value={s.sy} min={2024} max={2030} step={1} onChange={v=>up(x=>{x.sy=v;})}/>
-        <SR label="Startmonat" value={s.sm} min={0} max={11} step={1} onChange={v=>up(x=>{x.sm=v;})} format={v=>ML[v]}/>
-        <SR label="MRR" value={s.mrr0} min={0} max={1e5} step={500} onChange={v=>up(x=>{x.mrr0=v;})} format={fmt} suffix=" €"/>
-        <SR label="Startkapital" value={s.cash} min={1e4} max={5e6} step={1e4} onChange={v=>up(x=>{x.cash=v;})} format={fmt} suffix=" €"/>
-        <SR label="Org. Wachstum" value={s.orgG} min={0} max={25} step={0.5} onChange={v=>up(x=>{x.orgG=v;})} suffix="%"/>
-        <SR label="Churn" value={s.churn} min={0} max={15} step={0.5} onChange={v=>up(x=>{x.churn=v;})} suffix="%"/>
-        <IR label="Warnung ab # Projekten" value={s.overloadWarnProjects??3} type="number" onChange={v=>up(x=>{x.overloadWarnProjects=Math.max(1,v||1);if((x.overloadDangerProjects??4)<=x.overloadWarnProjects)x.overloadDangerProjects=x.overloadWarnProjects+1;})}/>
-        <IR label="Kritisch ab # Projekten" value={s.overloadDangerProjects??4} type="number" onChange={v=>up(x=>{x.overloadDangerProjects=Math.max((x.overloadWarnProjects??3)+1,v||((x.overloadWarnProjects??3)+1));})}/>
-        {s.saves?.length>0&&<div><SH>Gespeicherte Stände</SH>{s.saves.map(sv=> <div key={sv.id} style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`0.5px solid ${C.b}`,fontSize:11,alignItems:"center",gap:6}}><span style={{fontWeight:500,flex:1}}>{sv.name}</span><span style={{color:C.t3}}>{sv.date}</span><Btn small onClick={()=>loadSt(sv)}>Laden</Btn><Btn small color="danger" onClick={()=>up(x=>{x.saves=(x.saves||[]).filter(v=>v.id!==sv.id);})}>×</Btn></div>)}</div>}
-        <SH>Daten</SH>
-        <Btn color="danger" onClick={async()=>{if(window.confirm("Reset?")){setS(INIT);try{await window.storage.set("lp-v5",JSON.stringify(INIT));}catch(e){}}}}>Alles zurücksetzen</Btn></div>
-      </div>}
+      {tab==="set"&&<SettingsPage
+        s={s}
+        session={session}
+        C={C}
+        IR={IR}
+        SR={SR}
+        SH={SH}
+        Btn={Btn}
+        BadgeLegacy={Badge}
+        Tog={Tog}
+        ROLE_MITARBEITEND={ROLE_MITARBEITEND}
+        ROLE_LEITUNG={ROLE_LEITUNG}
+        TABS={TABS}
+        mS={mS}
+        up={up}
+        fmt={fmt}
+        INIT={INIT}
+        setS={setS}
+        mergedDemoPerms={mergedDemoPerms}
+        DEFAULT_DEMO_PERMS={DEFAULT_DEMO_PERMS}
+        loadAdminUsers={loadAdminUsers}
+        adminErr={adminErr}
+        adminLoading={adminLoading}
+        adminUsers={adminUsers}
+        adminBusyUser={adminBusyUser}
+        changeAdminRole={changeAdminRole}
+        appRoleFromDb={appRoleFromDb}
+        normalizedPerms={normalizedPerms}
+        adminPermUserId={adminPermUserId}
+        setAdminPermUserId={setAdminPermUserId}
+        adminPermDraft={adminPermDraft}
+        setAdminPermDraft={setAdminPermDraft}
+        saveAdminPerms={saveAdminPerms}
+        inviteEmail={inviteEmail}
+        setInviteEmail={setInviteEmail}
+        inviteName={inviteName}
+        setInviteName={setInviteName}
+        inviteRole={inviteRole}
+        setInviteRole={setInviteRole}
+        sendInvite={sendInvite}
+        inviteBusy={inviteBusy}
+        inviteMsg={inviteMsg}
+        loadDirectory={loadDirectory}
+        directoryErr={directoryErr}
+        directoryLoading={directoryLoading}
+        directoryRows={directoryRows}
+        dirForm={dirForm}
+        setDirForm={setDirForm}
+        DEPARTMENT_OPTIONS={DEPARTMENT_OPTIONS}
+        saveDirectoryRow={saveDirectoryRow}
+        dirBusy={dirBusy}
+        deleteDirectoryRow={deleteDirectoryRow}
+        addDirectoryPersonToTeam={addDirectoryPersonToTeam}
+        memberKey={memberKey}
+        loadSt={loadSt}
+      />}
 
       {/* ══ MODALS ══ */}
       {modal?.type==="kpi"&&(()=>{const k=kpiRows.find(x=>x.id===modal.id);if(!k) return null;return <Modal title={k.n} onClose={()=>setModal(null)} maxWidth={520}>
@@ -1920,35 +3260,46 @@ export default function App(){
           const cx=projComplexity[pr.id]||"simple";
           const cr=projComplexityRank(cx);
           const isSimple=cx==="simple";
-          const vis={tasks:true,gates:true,revenue:true,...(projEditVis[pr.id]||{})};
+          const patchPmKit=(fn)=>up(x=>{const i=x.projects.findIndex(p=>p.id===pr.id);if(i<0)return;const cur={...defaultPmKit(),...x.projects[i].pmKit};fn(cur);x.projects[i].pmKit=cur;});
+          const kit=mergePmKit(pr);
+          const pmRo=!roleCanEdit(s);
+          const editTab=projEditTab[pr.id]||"setup";
           return <>
-        <div className="lp-modal-stack">
-          <div style={{display:"flex",gap:6,flexWrap:"wrap",padding:"2px 2px 0"}}>
-            <span className="lp-stat-chip">Setup</span>
-            <span className="lp-stat-chip">Finanzen</span>
-            <span className="lp-stat-chip">Aufgaben</span>
-            <span className="lp-stat-chip">Gates</span>
-            <span className="lp-stat-chip">Einnahmen</span>
-          </div>
-          <div style={{display:"flex",gap:6,flexWrap:"wrap",padding:"0 2px"}}>
-            <div style={{display:"flex",alignItems:"center",gap:4}}>
-              <span style={{fontSize:9,color:C.t3}}>Komplexität:</span>
-              <select value={cx} onChange={e=>setProjComplexity(v=>({...v,[pr.id]:e.target.value}))} style={{padding:"2px 6px",fontSize:9,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}>
-                <option value="simple">Einfach</option>
-                <option value="advanced">Erweitert</option>
-                <option value="expert">Experte</option>
-              </select>
+        <div className="lp-modal-stack lp-proj-modal-stack">
+          <div className="lp-proj-edit-top">
+            <div className="lp-proj-edit-top-bar">
+              <div style={{minWidth:0}}>
+                <div className="lp-proj-edit-kicker">{pmRo?"Ansicht":"Bearbeitungsmodus"}</div>
+                <div className="lp-proj-edit-lead">{[pr.category,pr.status].filter(Boolean).join(" · ")||"Projekt"}</div>
+                <div className="lp-proj-edit-sub">{pmRo?"Alle Felder sind schreibgeschützt.":"Bereiche über die Tabs getrennt pflegen — Änderungen wirken auf Cashflow, Kapazität und Risiken."}</div>
+              </div>
+              <div style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:8,flexShrink:0}}>
+                {pmRo&&<Badge color="amber">Nur Lesen</Badge>}
+                <div style={{display:"flex",alignItems:"center",gap:6}}>
+                  <span className="lp-proj-micro" style={{margin:0}}>Komplexität</span>
+                  <select value={cx} disabled={pmRo} onChange={e=>setProjComplexity(v=>({...v,[pr.id]:e.target.value}))} style={{padding:"3px 8px",fontSize:10,borderRadius:7,border:`1px solid ${C.b}`,background:C.bg,color:C.t,fontWeight:600}}>
+                    <option value="simple">Einfach</option>
+                    <option value="advanced">Erweitert</option>
+                    <option value="expert">Experte</option>
+                  </select>
+                </div>
+              </div>
             </div>
-            <Btn small color={vis.tasks?"primary":undefined} onClick={()=>setProjEditVis(v=>({...v,[pr.id]:{...(v[pr.id]||{}),tasks:!vis.tasks}}))}>{vis.tasks?"Aufgabenplanung ausblenden":"Aufgabenplanung einblenden"}</Btn>
-            {!isSimple&&<Btn small color={vis.gates?"primary":undefined} onClick={()=>setProjEditVis(v=>({...v,[pr.id]:{...(v[pr.id]||{}),gates:!vis.gates}}))}>{vis.gates?"Gates ausblenden":"Gates einblenden"}</Btn>}
-            {!isSimple&&<Btn small color={vis.revenue?"primary":undefined} onClick={()=>setProjEditVis(v=>({...v,[pr.id]:{...(v[pr.id]||{}),revenue:!vis.revenue}}))}>{vis.revenue?"Einnahmen ausblenden":"Einnahmen einblenden"}</Btn>}
+            <div className="lp-proj-edit-tabs">
+              <div className="lp-tabbar" role="tablist" aria-label={`Bearbeiten ${pr.name}`}>
+                {[{id:"setup",l:"Steuerung"},{id:"tasks",l:"Delivery"},!isSimple&&{id:"gates",l:"Gates"},!isSimple&&{id:"revenue",l:"Commercial"},cx==="expert"&&{id:"expert",l:"Experte"}].filter(Boolean).map(t=>
+                  <button key={t.id} type="button" role="tab" aria-selected={editTab===t.id} className={`lp-tab${editTab===t.id?" active":""}`} onClick={()=>setProjEditTab(v=>({...v,[pr.id]:t.id}))}>{t.l}</button>
+                )}
+              </div>
+            </div>
           </div>
-          {!isSimple&&<div className="lp-modal-block">
+          {editTab==="setup"&&<div className="lp-modal-block lp-proj-edit-section">
             <div className="lp-modal-title">Projekt-Setup</div>
             <div className="lp-edit-grid">
               <div><IR label="Name" value={pr.name} onChange={v=>upd("projects",pr.id,{name:v})}/></div>
               <div><Sel label="Status" value={pr.status} onChange={v=>upd("projects",pr.id,{status:v})} options={["Geplant","Aktiv","Pausiert","Done"]}/></div>
             </div>
+            <Sel label="Kategorie" value={pr.category||"Kunde"} onChange={v=>upd("projects",pr.id,{category:v})} options={PROJECT_CATEGORIES}/>
             <IR label="Budget" value={pr.budget||0} type="number" onChange={v=>upd("projects",pr.id,{budget:v})}/>
             <SR label="Start" value={pr.start} min={0} max={s.pm-1} step={1} onChange={v=>upd("projects",pr.id,{start:v})} format={v=>mL(v,s.sy,s.sm)}/>
             <SR label="Ende" value={pr.end} min={0} max={s.pm-1} step={1} onChange={v=>upd("projects",pr.id,{end:v})} format={v=>mL(v,s.sy,s.sm)}/>
@@ -1956,7 +3307,7 @@ export default function App(){
             <div className="lp-subtle-help" style={{marginTop:4}}>Hinweis: Einkaufsposten wirken auf Cashflow, Stunden auf Kapazität und Abhängigkeiten auf Risiko/Termin.</div>
           </div>}
 
-          {!isSimple&&<div className="lp-modal-block">
+          {!isSimple&&editTab==="setup"&&<div className="lp-modal-block lp-proj-edit-section">
             <div className="lp-modal-title">Finanz- und Szenarioplanung</div>
             <div className="lp-edit-grid">
               <div><IR label="Reserve %" value={pr.contingencyPct??12} type="number" onChange={v=>upd("projects",pr.id,{contingencyPct:v})}/></div>
@@ -1969,7 +3320,7 @@ export default function App(){
             {cr>=2&&<IR label="Revenue Worst %" value={pr.revWorstFactor??75} type="number" onChange={v=>upd("projects",pr.id,{revWorstFactor:v})}/>}
           </div>}
 
-          {vis.tasks&&<div className="lp-modal-block">
+          {editTab==="tasks"&&<div className="lp-modal-block lp-proj-edit-section">
             <div className="lp-modal-title">Aufgabenplanung</div>
         {(pr.tasks||[]).map((t0,ti)=>{const t=taskObj(t0,memberKey(s.team[0])||"");const hardGate=firstOpenGateMonth(pr);const blockedByGate=!!hardGate&&((t.s??0)>hardGate.mo||((t.s??0)===hardGate.mo&&clampW(t.sWeek)>clampW(hardGate.week)));return <div key={ti} className="lp-task-row">
           <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6,paddingBottom:4,borderBottom:`1px solid ${C.b}`}}>
@@ -2080,7 +3431,7 @@ export default function App(){
         </div>;})}<Btn small onClick={()=>upd("projects",pr.id,{tasks:[...(pr.tasks||[]),{id:gid(),name:"Neue Aufgabe",s:pr.start,e:pr.start+2,sWeek:1,eWeek:4,owner:memberKey(s.team[0])||"",h:40,status:"Geplant",gateMode:"required",priority:3,stream:(streamOptions[0]||"Integration"),kind:"System",station:"",vendor:"",qa:"",critical:false,buffer:0,deps:[],proc:[],subtasks:[]}]})}>+ Aufgabe</Btn>
           </div>}
 
-          {vis.gates&&!isSimple&&<div className="lp-modal-block">
+          {editTab==="gates"&&!isSimple&&<div className="lp-modal-block lp-proj-edit-section">
         <div className="lp-modal-title">Gates & Checklisten</div>
         {(pr.milestones||[]).map((m0,mi)=>{const m=gateObj(m0,pr.start);const checks=gateChecklistForProject(m,pr.tasks,pr.milestones);return <div key={mi} style={{border:`1px solid ${C.b}`,borderRadius:8,padding:6,marginBottom:6}}>
           <div style={{display:"flex",gap:3,marginBottom:4,fontSize:10,alignItems:"center"}}>
@@ -2143,7 +3494,7 @@ export default function App(){
         <Btn small onClick={()=>upd("projects",pr.id,{milestones:[...(pr.milestones||[]),{id:gid(),name:"Neues Gate",mo:pr.start,week:4,checklist:[]}]})}>+ Gate</Btn>
           </div>}
 
-          {vis.revenue&&!isSimple&&<div className="lp-modal-block">
+          {editTab==="revenue"&&!isSimple&&<div className="lp-modal-block lp-proj-edit-section">
         <div className="lp-modal-title">Projekt-Einnahmen</div>
         {(pr.revenue||[]).map((r,ri)=> <div key={ri} style={{display:"flex",gap:3,marginBottom:2,fontSize:10,alignItems:"center"}}>
           <input value={r.l} onChange={e=>{const rs=[...pr.revenue];rs[ri]={...rs[ri],l:e.target.value};upd("projects",pr.id,{revenue:rs});}} style={{flex:1,padding:"2px 4px",fontSize:10,borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
@@ -2153,11 +3504,11 @@ export default function App(){
           <Btn small color="danger" onClick={()=>{const rs=[...pr.revenue];rs.splice(ri,1);upd("projects",pr.id,{revenue:rs});}}>×</Btn>
         </div>)}<Btn small onClick={()=>upd("projects",pr.id,{revenue:[...(pr.revenue||[]),{l:"Zahlung",amt:0,mo:pr.start,week:1}]})}>+ Einnahme</Btn>
           </div>}
-          {cx==="expert"&&<div className="lp-modal-block">
+          {cx==="expert"&&editTab==="expert"&&<div className="lp-modal-block lp-proj-edit-section">
         <div className="lp-modal-title">Expert-Features (Analyse)</div>
         <div style={{display:"flex",gap:4,flexWrap:"wrap",marginBottom:8}}>
-          <Btn small onClick={()=>{const by=s.currentUser||"Leitung";up(x=>{const i=(x.projects||[]).findIndex(p=>p.id===pr.id);if(i<0)return;const snap=dclone(x.projects[i]);x.projects[i].baseline={at:new Date().toLocaleString("de-DE"),by,snapshot:snap};x.projects[i].changeLog=[...(x.projects[i].changeLog||[]),{id:gid(),at:new Date().toLocaleString("de-DE"),by,reason:"Baseline eingefroren"}];});}}>Baseline einfrieren</Btn>
-          <Btn small onClick={()=>{const reason=window.prompt("Change-Reason");if(!reason)return;const by=s.currentUser||"Leitung";up(x=>{const i=(x.projects||[]).findIndex(p=>p.id===pr.id);if(i<0)return;x.projects[i].changeLog=[...(x.projects[i].changeLog||[]),{id:gid(),at:new Date().toLocaleString("de-DE"),by,reason}];});}}>Change-Eintrag</Btn>
+          {roleCanEdit(s)&&<><Btn small onClick={()=>{const by=s.currentUser||ROLE_LEITUNG;up(x=>{const i=(x.projects||[]).findIndex(p=>p.id===pr.id);if(i<0)return;const snap=dclone(x.projects[i]);x.projects[i].baseline={at:new Date().toLocaleString("de-DE"),by,snapshot:snap};x.projects[i].changeLog=[...(x.projects[i].changeLog||[]),{id:gid(),at:new Date().toLocaleString("de-DE"),by,reason:"Baseline eingefroren"}];});}}>Baseline einfrieren</Btn>
+          <Btn small onClick={()=>{const reason=window.prompt("Change-Reason");if(!reason)return;const by=s.currentUser||ROLE_LEITUNG;up(x=>{const i=(x.projects||[]).findIndex(p=>p.id===pr.id);if(i<0)return;x.projects[i].changeLog=[...(x.projects[i].changeLog||[]),{id:gid(),at:new Date().toLocaleString("de-DE"),by,reason}];});}}>Change-Eintrag</Btn></>}
           {pr.baseline&&<Badge color="teal">Baseline: {pr.baseline.at}</Badge>}
         </div>
         {pr.baseline&&<div style={{display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:6,marginBottom:8}}>
@@ -2206,6 +3557,88 @@ export default function App(){
           <Num label="Cost/Revenue Ratio" value={st.plannedRevenue>0?`${Math.round((st.procCost/st.plannedRevenue)*100)}%`:"—"} sub={`${fE(st.procCost)} / ${fE(st.plannedRevenue)}`}/>
           <Num label="Risk-Hinweis" value={st.riskLevel==="high"?"Hoch":st.riskLevel==="med"?"Mittel":"Niedrig"} status={st.riskLevel==="high"?"danger":st.riskLevel==="med"?"warn":"ok"}/>
         </div>
+        <div className="lp-modal-title" style={{marginTop:14}}>PM-Methodik · Auftrag, Deliverables, RACI, Issues, Change, Steuerung</div>
+        <p style={{fontSize:9,color:C.t3,margin:"0 0 10px",lineHeight:1.45}}>Inhaltlich gekoppelt an Ihre <strong>Gates</strong> und <strong>Tasks</strong> im gleichen Projekt. <strong>Outlook:</strong> Termine als .ics erzeugen (Teilnehmer mit E-Mail in „Mitarbeitende“). Ohne Microsoft Graph wird nicht automatisch gesendet — Datei herunterladen und in Outlook öffnen oder weiterleiten.</p>
+        <div className="lp-surface" style={{marginBottom:8}}>
+          <div style={{fontSize:10,fontWeight:600,marginBottom:6}}>1) Projektauftrag &amp; Scope</div>
+          {[["goal","Ziel / Nutzen"],["scopeIn","Scope (enthalten)"],["scopeOut","Out-of-Scope"],["successKpis","Erfolgskriterien / KPIs"],["sponsor","Sponsor / Steering"]].map(([k,lab])=><div key={k} style={{marginBottom:6}}><div style={{fontSize:9,color:C.t2}}>{lab}</div><textarea value={kit.charter[k]||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{p.charter={...p.charter,[k]:e.target.value};})} rows={k==="goal"?2:1} style={{width:"100%",fontSize:10,padding:5,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>)}
+        </div>
+        <div className="lp-surface" style={{marginBottom:8}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}><div style={{fontSize:10,fontWeight:600}}>2) Deliverables (WBS-light)</div>{!pmRo&&<Btn small onClick={()=>patchPmKit(p=>{p.deliverables=[...p.deliverables,{id:gid(),name:"Neues Deliverable",dueMo:pr.start,owner:"",status:"Geplant"}];})}>+ Deliverable</Btn>}</div>
+          {kit.deliverables.length===0&&<div style={{fontSize:9,color:C.t3}}>Noch keine Deliverables — erfasst messbare Projektergebnisse.</div>}
+          {kit.deliverables.map((d,i)=><div key={d.id} style={{display:"grid",gridTemplateColumns:"1fr 80px 100px 90px auto",gap:4,alignItems:"center",marginBottom:4,fontSize:10}}>
+            <input value={d.name} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.deliverables];x[i]={...x[i],name:e.target.value};p.deliverables=x;})} style={{padding:"3px 5px",borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+            <input type="number" value={d.dueMo} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.deliverables];x[i]={...x[i],dueMo:+e.target.value};p.deliverables=x;})} title="Fällig Plan-Monat" style={{padding:"3px",borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+            <input value={d.owner} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.deliverables];x[i]={...x[i],owner:e.target.value};p.deliverables=x;})} placeholder="Owner" style={{padding:"3px",borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+            <select value={d.status||"Geplant"} disabled={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.deliverables];x[i]={...x[i],status:e.target.value};p.deliverables=x;})} style={{padding:"2px",fontSize:9,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}>{["Geplant","In Arbeit","Done","Risiko"].map(o=><option key={o} value={o}>{o}</option>)}</select>
+            {!pmRo&&<Btn small color="danger" onClick={()=>patchPmKit(p=>{p.deliverables=p.deliverables.filter((_,j)=>j!==i);})}>×</Btn>}
+          </div>)}
+        </div>
+        <div className="lp-surface" style={{marginBottom:8}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}><div style={{fontSize:10,fontWeight:600}}>3) RACI (Auszug)</div>{!pmRo&&<Btn small onClick={()=>patchPmKit(p=>{p.raci=[...p.raci,{id:gid(),wp:"Arbeitspaket / Thema",r:"",a:"",c:"",i:""}];})}>+ Zeile</Btn>}</div>
+          <div style={{fontSize:9,color:C.t3,marginBottom:4}}>R=Responsible, A=Accountable, C=Consulted, I=Informed — Namen oder Rollen wie in Tasks.</div>
+          {kit.raci.map((row,i)=><div key={row.id} style={{display:"grid",gridTemplateColumns:"1fr 72px 72px 72px 72px auto",gap:3,alignItems:"center",marginBottom:3,fontSize:9}}>
+            <input value={row.wp} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.raci];x[i]={...x[i],wp:e.target.value};p.raci=x;})} style={{padding:"2px 4px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+            {["r","a","c","i"].map(k=><input key={k} value={row[k]||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.raci];x[i]={...x[i],[k]:e.target.value};p.raci=x;})} placeholder={k.toUpperCase()} style={{padding:"2px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>)}
+            {!pmRo&&<Btn small color="danger" onClick={()=>patchPmKit(p=>{p.raci=p.raci.filter((_,j)=>j!==i);})}>×</Btn>}
+          </div>)}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:8}}>
+          <div className="lp-surface">
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}><div style={{fontSize:10,fontWeight:600}}>4) Issues</div>{!pmRo&&<Btn small onClick={()=>patchPmKit(p=>{p.issues=[...p.issues,{id:gid(),title:"",owner:"",status:"Offen",dueMo:pr.start}];})}>+ Issue</Btn>}</div>
+            {kit.issues.map((iss,i)=><div key={iss.id} style={{display:"grid",gridTemplateColumns:"1fr 70px 70px 50px auto",gap:3,marginBottom:3,fontSize:9}}>
+              <input value={iss.title} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.issues];x[i]={...x[i],title:e.target.value};p.issues=x;})} placeholder="Thema" style={{padding:"2px 4px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+              <input value={iss.owner} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.issues];x[i]={...x[i],owner:e.target.value};p.issues=x;})} placeholder="Owner" style={{padding:"2px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+              <select value={iss.status} disabled={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.issues];x[i]={...x[i],status:e.target.value};p.issues=x;})} style={{fontSize:9,padding:"2px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}>{["Offen","In Arbeit","Gelöst"].map(o=><option key={o} value={o}>{o}</option>)}</select>
+              <input type="number" value={iss.dueMo} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.issues];x[i]={...x[i],dueMo:+e.target.value};p.issues=x;})} style={{padding:"2px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+              {!pmRo&&<Btn small color="danger" onClick={()=>patchPmKit(p=>{p.issues=p.issues.filter((_,j)=>j!==i);})}>×</Btn>}
+            </div>)}
+          </div>
+          <div className="lp-surface">
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}><div style={{fontSize:10,fontWeight:600}}>5) Change Requests</div>{!pmRo&&<Btn small onClick={()=>patchPmKit(p=>{p.changeRequests=[...p.changeRequests,{id:gid(),title:"",impact:"",status:"Entwurf"}];})}>+ Change</Btn>}</div>
+            {kit.changeRequests.map((ch,i)=><div key={ch.id} style={{display:"grid",gridTemplateColumns:"1fr 1fr 80px auto",gap:3,marginBottom:3,fontSize:9}}>
+              <input value={ch.title} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.changeRequests];x[i]={...x[i],title:e.target.value};p.changeRequests=x;})} placeholder="Änderung" style={{padding:"2px 4px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+              <input value={ch.impact} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.changeRequests];x[i]={...x[i],impact:e.target.value};p.changeRequests=x;})} placeholder="Impact (Zeit/Kosten/Scope)" style={{padding:"2px 4px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+              <select value={ch.status} disabled={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.changeRequests];x[i]={...x[i],status:e.target.value};p.changeRequests=x;})} style={{fontSize:9,padding:"2px",borderRadius:4,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}>{["Entwurf","Zur Freigabe","Genehmigt","Abgelehnt"].map(o=><option key={o} value={o}>{o}</option>)}</select>
+              {!pmRo&&<Btn small color="danger" onClick={()=>patchPmKit(p=>{p.changeRequests=p.changeRequests.filter((_,j)=>j!==i);})}>×</Btn>}
+            </div>)}
+          </div>
+        </div>
+        <div className="lp-surface" style={{marginBottom:8}}>
+          <div style={{fontSize:10,fontWeight:600,marginBottom:4}}>6) Steuerungs-Rhythmus (Freitext)</div>
+          <textarea value={kit.commsCadence||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{p.commsCadence=e.target.value;})} placeholder="z. B. Weekly Ops Di10:00, Steering 1. Fr im Monat, Gate-Reviews mit Checklisten …" rows={2} style={{width:"100%",fontSize:10,padding:5,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+        </div>
+        <div className="lp-surface" style={{marginBottom:8}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}><div style={{fontSize:10,fontWeight:600}}>7) Termine &amp; Outlook (.ics)</div>{!pmRo&&<Btn small onClick={()=>patchPmKit(p=>{const start=new Date();start.setMinutes(0,0,0);start.setHours(start.getHours()+1);p.meetings=[...p.meetings,{id:gid(),title:"Steering / Gate-Review",desc:`Projekt: ${pr.name}`,location:"",startLocal:toDatetimeLocalValue(start),durationMin:60,agendaLink:"",attendeeTeamIds:(s.team||[]).slice(0,3).map(t=>t.id)}];})}>+ Termin</Btn>}</div>
+          {kit.meetings.length===0&&<div style={{fontSize:9,color:C.t3}}>Noch keine Termine — .ics enthält ATTENDEE-Zeilen nur für Kolleg:innen mit E-Mail im Profil.</div>}
+          {kit.meetings.map((m,mi)=><div key={m.id} style={{border:`1px solid ${C.b}`,borderRadius:8,padding:8,marginBottom:6}}>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:6}}>
+              <div><div style={{fontSize:9,color:C.t2}}>Titel</div><input value={m.title} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];x[mi]={...x[mi],title:e.target.value};p.meetings=x;})} style={{width:"100%",padding:"3px 5px",fontSize:10,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>
+              <div><div style={{fontSize:9,color:C.t2}}>Ort / Link</div><input value={m.location||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];x[mi]={...x[mi],location:e.target.value};p.meetings=x;})} style={{width:"100%",padding:"3px 5px",fontSize:10,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>
+            </div>
+            <div style={{marginBottom:6}}><div style={{fontSize:9,color:C.t2}}>Agenda-Link (URL, optional)</div><input value={m.agendaLink||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];x[mi]={...x[mi],agendaLink:e.target.value};p.meetings=x;})} placeholder="https://…" style={{width:"100%",padding:"3px 5px",fontSize:10,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>
+            <div style={{marginBottom:6}}><div style={{fontSize:9,color:C.t2}}>Agenda / Notizen</div><textarea value={m.desc||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];x[mi]={...x[mi],desc:e.target.value};p.meetings=x;})} rows={2} style={{width:"100%",fontSize:10,padding:5,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>
+            <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center",marginBottom:6}}>
+              <div><span style={{fontSize:9,color:C.t2}}>Start</span><input type="datetime-local" value={m.startLocal||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];x[mi]={...x[mi],startLocal:e.target.value};p.meetings=x;})} style={{marginLeft:4,padding:"3px",fontSize:10,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>
+              <div><span style={{fontSize:9,color:C.t2}}>Min</span><input type="number" min={15} step={15} value={m.durationMin||60} readOnly={pmRo} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];x[mi]={...x[mi],durationMin:+e.target.value};p.meetings=x;})} style={{width:48,marginLeft:4,padding:"3px",fontSize:10,borderRadius:5,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/></div>
+            </div>
+            <div style={{fontSize:9,color:C.t2,marginBottom:4}}>Teilnehmer (E-Mail aus Stammdaten)</div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:6,marginBottom:6}}>
+              {(s.team||[]).map(tm=><label key={tm.id} style={{display:"flex",alignItems:"center",gap:4,fontSize:9,cursor:pmRo?"default":"pointer"}}>
+                <input type="checkbox" disabled={pmRo} checked={(m.attendeeTeamIds||[]).includes(tm.id)} onChange={e=>patchPmKit(p=>{const x=[...p.meetings];const ids=new Set(x[mi].attendeeTeamIds||[]);if(e.target.checked)ids.add(tm.id);else ids.delete(tm.id);x[mi]={...x[mi],attendeeTeamIds:[...ids]};p.meetings=x;})}/>
+                {memberKey(tm)}{tm.email?` (${tm.email})`:" (ohne E-Mail)"}
+              </label>)}
+            </div>
+            <div style={{display:"flex",gap:4,flexWrap:"wrap"}}>
+              <Btn small onClick={()=>{const start=m.startLocal?new Date(m.startLocal):new Date();const end=new Date(start.getTime()+Math.max(15,m.durationMin||60)*60000);const att=teamAttendees(s,m.attendeeTeamIds||[]);downloadIcsFile({title:`${pr.name} · ${m.title||"Termin"}`,description:[m.desc,m.agendaLink?`Link: ${m.agendaLink}`:"",`Projekt: ${pr.name}`,att.length?`Teilnehmer: ${att.map(a=>`${a.name} <${a.email}>`).join("; ")}`:""].filter(Boolean).join("\n"),location:m.location||"",start,end,attendees:att});}}>Outlook-Termin (.ics)</Btn>
+              {!pmRo&&<Btn small color="danger" onClick={()=>patchPmKit(p=>{p.meetings=p.meetings.filter((_,j)=>j!==mi);})}>Entfernen</Btn>}
+            </div>
+          </div>)}
+        </div>
+        <div className="lp-surface">
+          <div style={{fontSize:10,fontWeight:600,marginBottom:4}}>8) Lessons Learned</div>
+          <textarea value={kit.lessons||""} readOnly={pmRo} onChange={e=>patchPmKit(p=>{p.lessons=e.target.value;})} placeholder="Nach jedem Gate oder Projektende: Was lief gut, was ändern wir beim nächsten Mal?" rows={3} style={{width:"100%",fontSize:10,padding:5,borderRadius:6,border:`0.5px solid ${C.b}`,background:C.bg,color:C.t}}/>
+        </div>
           </div>}
         </div>
       </>;})()}
@@ -2228,7 +3661,7 @@ export default function App(){
         const warnProjects=Math.max(1,s.overloadWarnProjects??3);
         const dangerProjects=Math.max(warnProjects+1,s.overloadDangerProjects??4);
         return <Modal title={memberKey(t)} onClose={()=>setModal(null)}>
-          <IR label="Name" value={t.name||""} onChange={v=>upd("team",t.id,{name:v})}/><IR label="Rolle" value={t.role} onChange={v=>upd("team",t.id,{role:v})}/><IR label="Gehalt (Monat)" value={t.cost} type="number" onChange={v=>upd("team",t.id,{cost:v})}/><SR label="Anzahl (FTE)" value={t.cnt||1} min={1} max={5} step={1} onChange={v=>upd("team",t.id,{cnt:v})}/><IR label="Basis h/Woche" value={t.hw} type="number" onChange={v=>upd("team",t.id,{hw:v})}/><Sel label="Abteilung" value={t.dept} onChange={v=>upd("team",t.id,{dept:v})} options={["Mgmt","Tech","Produkt","Sales","Marketing","HR","Sonstiges"]}/>
+          <IR label="Name" value={t.name||""} onChange={v=>upd("team",t.id,{name:v})}/><IR label="Rolle" value={t.role} onChange={v=>upd("team",t.id,{role:v})}/><IR label="E-Mail" value={t.email||""} onChange={v=>upd("team",t.id,{email:v})} ph="für Kalendereinladungen (.ics)"/><IR label="Gehalt (Monat)" value={t.cost} type="number" onChange={v=>upd("team",t.id,{cost:v})}/><SR label="Anzahl (FTE)" value={t.cnt||1} min={1} max={5} step={1} onChange={v=>upd("team",t.id,{cnt:v})}/><IR label="Basis h/Woche" value={t.hw} type="number" onChange={v=>upd("team",t.id,{hw:v})}/><Sel label="Abteilung" value={t.dept} onChange={v=>upd("team",t.id,{dept:v})} options={["Mgmt","Tech","Produkt","Sales","Marketing","HR","Sonstiges"]}/>
           <div style={{fontSize:10,color:C.t2,marginBottom:8,lineHeight:1.4}}>FTE und Stunden wirken auf Kapazität und Kosten. Detaillierte Wochentage stehen unter „Mitarbeitende“ → „Arbeitszeiten“.</div>
           <SH>Auslastung (3 Mo.)</SH>
           <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:6}}><div style={{flex:1,minWidth:0}}><Bar value={utilPct} max={100} h={6} track="soft" color={utilPct>90?C.r8:utilPct>70?C.a8:C.g8}/></div><span style={{fontSize:11,fontWeight:500,whiteSpace:"nowrap"}}>{Math.round(totalH)}h / {Math.round(avail)}h ({Math.round(utilPct)}%)</span></div>
